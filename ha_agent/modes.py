@@ -131,8 +131,9 @@ _HOME_WORDS = {
     "volume", "mute", "unmute", "brightness", "dim", "brighter", "dimmer", "automation",
     "automations", "scene", "routine", "goodnight", "alexa", "echo", "speaker", "sensor", "humidity",
 }
-_HOME_PHRASES = ("turn on", "turn off", "switch on", "switch off", "turn it", "turn the", "is the",
-                 "set the", "how warm", "how cold", "temperature in", "wake me")
+# No generic phrases like "is the" / "set the": "what is the capital of France?" matched them.
+_HOME_PHRASES = ("turn on", "turn off", "switch on", "switch off", "turn it", "turn the",
+                 "how warm", "how cold", "temperature in", "wake me")
 
 _CODE_WORDS = {
     "python", "javascript", "typescript", "java", "c#", "csharp", "c++", "rust", "golang", "sql",

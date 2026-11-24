@@ -36,8 +36,14 @@ async def web_search(query: str, limit: int = 5) -> str:
     if not query:
         return "error: empty search"
 
-    def run():
+    try:
         from ddgs import DDGS
+    except ImportError:
+        # Not a passing failure: retrying can't help, and "try again" made the model loop.
+        return ("error: web search isn't installed on this computer (pip install ddgs). "
+                "Don't retry; answer from what you know and say it may be out of date.")
+
+    def run():
         return DDGS().text(query, max_results=limit)
 
     # DuckDuckGo often rejects the first request of a session, so retry once before giving up.

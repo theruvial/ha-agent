@@ -102,6 +102,15 @@ class OpenUrl(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((await web.open_url(url, s)).startswith("error: blocked"))
 
 
+class WebSearch(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_search_library_says_so_instead_of_try_again(self):
+        with mock.patch.dict("sys.modules", {"ddgs": None}):   # None makes the import fail
+            result = await web.web_search("pytorch release notes")
+        self.assertIn("isn't installed", result)
+        self.assertIn("Don't retry", result)
+        self.assertNotIn("Try again", result)
+
+
 class Calc(unittest.TestCase):
     def test_huge_results_are_an_error_not_a_crash(self):
         for expr in ("10**5000", "(10**999)*(10**999)*(10**999)*(10**999)*(10**999)",

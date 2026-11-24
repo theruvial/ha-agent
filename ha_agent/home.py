@@ -27,6 +27,15 @@ _ROUTE_STOP = {"the", "and", "for", "with", "power", "state", "status", "mode", 
                "sun", "default", "current", "battery", "signal", "connected", "do", "not", "disturb"}
 
 
+# Domains whose names say "this message is about the house". Sensors, update entities, weather,
+# zones, persons etc. are left out: their names ("Latest Version", "Next Alarm", "Forecast Home")
+# are everyday words, and counting them sent questions like "what's new in the latest version of
+# pytorch" to home mode.
+ROUTE_DOMAINS = {"light", "fan", "switch", "media_player", "climate", "cover", "lock", "vacuum",
+                 "humidifier", "water_heater", "remote", "siren", "valve", "scene", "script",
+                 "automation", "input_boolean"}
+
+
 def _norm(s: str) -> str:
     return " ".join(s.lower().replace("_", " ").replace("'", "").split())
 
@@ -54,10 +63,12 @@ class Home:
     def device_words(self) -> set[str]:
         """Distinctive lowercase words from device and area names, for mode routing.
 
-        Possessives ("Thea's Roku TV") are dropped so a person's name doesn't count as a device.
+        Only devices you can control count (ROUTE_DOMAINS). Possessives ("Thea's Roku TV") are
+        dropped so a person's name doesn't count as a device.
         """
         out: set[str] = set()
-        names = [self.name_of(e) for e in self._states] + list(self._areas)
+        names = [self.name_of(e) for e in self._states
+                 if e.split(".", 1)[0] in ROUTE_DOMAINS] + list(self._areas)
         for n in names:
             for w in n.lower().split():
                 if "'s" in w or "’s" in w:
