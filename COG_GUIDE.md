@@ -55,6 +55,11 @@ agent.mode(conversation_id)            # current mode, default "general"
 agent.set_mode(conversation_id, "code")  # raises ValueError for unknown names
 # MODES (from ha_agent import MODES): dict name -> Mode with .title, e.g. MODES["home"].title == "Home"
 agent.forget(conversation_id)          # wipe that conversation's memory
+agent.has_history(conversation_id)     # True if the agent remembers anything for it (False after a restart)
+agent.remember(conversation_id, [      # add earlier turns, oldest first, e.g. rebuilt from a Discord thread
+    ("user", "Thea: turn off the bed fan"),   # role "user"/"assistant"; ValueError for anything else
+    ("assistant", "The bed fan is off."),
+])
 agent.set_thinking(conversation_id, on=None)  # toggle thinking (on=True/False to set); returns new value
 agent.thinking(conversation_id)        # current toggle value (default False = fast)
 await agent.reload_catalog()           # re-read HA's actions (after adding an integration); returns count
@@ -71,6 +76,31 @@ await agent.close()                    # close HTTP sessions
 
 `chat()` already serializes messages within one conversation, so the cog doesn't need its own lock.
 Different conversations can run at once; the GPU just queues them.
+
+`confirm` must return exactly `True` to allow. Anything else (`False`, `None`, a timeout) or an
+exception inside it counts as **declined**.
+
+### Memory, and restoring it after a restart
+- The agent keeps the last `history_turns` exchanges (default 6) per conversation id, in memory
+  only. A bot restart forgets them all. So do mode and the thinking toggle.
+- `remember(cid, turns)` adds earlier turns. It works the same way `chat()` stores turns: blank
+  texts are skipped, assistant text over 800 characters is clipped, and only the last
+  `history_turns` exchanges are kept, so passing a whole long thread is fine. It appends, so call
+  it once before the first `chat()` for that id, guarded by `has_history`:
+  ```python
+  if not agent.has_history(cid):
+      turns = []
+      async for m in thread.history(limit=20, oldest_first=False):   # newest first...
+          ...                                                          # build (role, text) pairs
+      agent.remember(cid, list(reversed(turns)))                       # ...so reverse to oldest first
+  reply = await agent.chat(cid, text, speaker=name, ...)
+  ```
+  Leave out the message you're about to pass to `chat()`, or it appears twice.
+- Write user turns the way `chat()` stores them: `"Name: message"` when you pass `speaker=`
+  (the cog does), with the bot mention stripped. Bot replies are `"assistant"`. Leave out footers,
+  confirmation prompts and error messages; only the conversation itself helps the model.
+- Only the most recently used `max_conversations` ids (constructor argument, default 500) are
+  kept; older ones are dropped and `has_history` turns False, so the same rebuild covers them.
 
 ## What the cog must do
 
@@ -92,6 +122,9 @@ Different conversations can run at once; the GPU just queues them.
 ### 3. Pick the conversation id
 - Use `f"discord:{channel.id}"` for a channel and `f"discord:dm:{user.id}"` for DMs.
   Same id = shared short-term memory ("turn it back on" works after "turn off the fan").
+- For one thread per request, use the thread's id (`f"discord:{thread.id}"`): each thread is its
+  own conversation. After a restart, rebuild it from the thread's messages with `remember()`
+  (see "Memory, and restoring it after a restart" above).
 
 ### 4. Call the agent
 - Wrap the call in `async with channel.typing():`. A normal reply takes 2–6 s; the first message

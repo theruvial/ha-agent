@@ -17,6 +17,11 @@ $env:HA_TOKEN = "<long-lived token from your HA profile → Security>"
 ```
 
 ## Test without touching the house
+Unit tests (fake HA, fake Ollama, no network):
+```powershell
+py -3.14 -m unittest discover -s tests
+```
+End-to-end with the real local model and a fake HA:
 ```powershell
 .venv\Scripts\python tests\fake_ha.py
 ```

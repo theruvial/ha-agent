@@ -1,6 +1,7 @@
 """Thin async client for the Home Assistant REST API."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -51,9 +52,14 @@ class HAClient:
                     except (ValueError, AttributeError):
                         pass
                     raise HAError(f"{r.status}: {text[:300]}")
-                return json.loads(text) if text else None
         except aiohttp.ClientError as e:
             raise HAError(f"could not reach Home Assistant: {e}") from e
+        except asyncio.TimeoutError as e:   # not a ClientError: the session's total timeout
+            raise HAError(f"Home Assistant didn't answer {method} {path} in time") from e
+        try:
+            return json.loads(text) if text else None
+        except ValueError as e:   # e.g. a proxy's HTML login page
+            raise HAError(f"Home Assistant sent something that isn't JSON for {path}: {text[:100]!r}") from e
 
     async def states(self) -> list[dict]:
         return await self._request("GET", "/api/states")

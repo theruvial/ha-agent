@@ -126,7 +126,10 @@ async def open_url(url: str, session: aiohttp.ClientSession) -> str:
                     return f"error: the site answered {r.status}"
                 kind = r.headers.get("Content-Type", "")
                 raw = await r.content.read(MAX_BYTES)
-                body = raw.decode(r.charset or "utf-8", errors="replace")
+                try:
+                    body = raw.decode(r.charset or "utf-8", errors="replace")
+                except LookupError:   # the page named a charset Python doesn't know
+                    body = raw.decode("utf-8", errors="replace")
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             return f"error: couldn't load the page ({type(e).__name__})"
         if "html" in kind:
@@ -149,6 +152,9 @@ _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
 _NAMES = {"pi": math.pi, "e": math.e}
 _FUNCS = {f: getattr(math, f) for f in ("sqrt", "sin", "cos", "tan", "log", "log10", "exp",
                                         "floor", "ceil", "radians", "degrees")} | {"abs": abs, "round": round}
+# About 1000 digits. Bigger integers are useless to the model, slow to build, and past Python's
+# 4300-digit limit they can't even be printed (str() raises ValueError).
+_MAX_BITS = 3400
 
 
 def calc(expr: str) -> str:
@@ -160,7 +166,13 @@ def calc(expr: str) -> str:
             a, b = ev(n.left), ev(n.right)
             if isinstance(n.op, ast.Pow) and abs(b) > 1000:
                 raise ValueError("exponent too large")
-            return _OPS[type(n.op)](a, b)
+            if (isinstance(n.op, ast.Pow) and isinstance(a, int) and isinstance(b, int)
+                    and abs(a) > 1 and b * math.log2(abs(a)) > _MAX_BITS):
+                raise ValueError("result too large")
+            v = _OPS[type(n.op)](a, b)
+            if isinstance(v, int) and v.bit_length() > _MAX_BITS:
+                raise ValueError("result too large")
+            return v
         if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
             return _OPS[type(n.op)](ev(n.operand))
         if isinstance(n, ast.Name) and n.id in _NAMES:

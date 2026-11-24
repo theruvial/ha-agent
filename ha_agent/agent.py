@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Awaitable, Callable
 
@@ -20,11 +21,18 @@ from .modes import DEFAULT_MODE, MODES, Mode, route
 CONFIRM_ACTIONS = {
     "lock.unlock", "lock.open", "alarm_control_panel.alarm_disarm",
     "homeassistant.restart", "homeassistant.stop", "homeassistant.reload_all",
-    "cover.open_cover",  # garage doors are covers
+    "cover.open_cover", "cover.toggle", "cover.set_cover_position",  # garage doors are covers
 }
 CONFIRM_DOMAINS = {"hassio", "backup", "update", "recorder", "system_log"}
+# The generic homeassistant.turn_on/toggle can open a cover or unlock a lock, so those ask too
+# when any target is in one of these domains. (turn_off only closes/locks, so it doesn't ask.)
+GENERIC_OPENERS = {"homeassistant.turn_on", "homeassistant.toggle"}
+SECURITY_DOMAINS = {"lock", "cover", "alarm_control_panel"}
+
+CLIP_CHARS = 800    # longer assistant answers are clipped in history (see _clip)
 
 ConfirmFn = Callable[[str], Awaitable[bool]]
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -55,7 +63,7 @@ async def _deny(_: str) -> bool:
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
-                 history_turns: int = 6, max_tool_calls: int = 8):
+                 history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
@@ -64,7 +72,8 @@ class HAAgent:
         self.model = model or os.environ.get("HA_AGENT_MODEL", "qwen3.5-4b")
         self.history_turns = history_turns
         self.max_tool_calls = max_tool_calls
-        self._history: dict[str, list[dict]] = {}
+        self.max_conversations = max_conversations
+        self._history: dict[str, list[dict]] = {}   # oldest-used first (see _history_for)
         self._locks: dict[str, asyncio.Lock] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
@@ -88,6 +97,59 @@ class HAAgent:
 
     def forget(self, conversation_id: str) -> None:
         self._history.pop(conversation_id, None)
+
+    # ---------- history ----------
+    def has_history(self, conversation_id: str) -> bool:
+        """Does the agent remember anything for this conversation? False after a restart."""
+        return bool(self._history.get(conversation_id))
+
+    def remember(self, conversation_id: str, turns: list[tuple[str, str]]) -> None:
+        """Add earlier turns to a conversation, e.g. rebuilt from a Discord thread after a restart.
+
+        turns: (role, text) pairs, oldest first; role is "user" or "assistant". Write user text
+        the way chat() stores it: "Name: message" when you pass speaker=, else just the message.
+        Blank texts are skipped, assistant text is clipped like chat()'s answers, and only the
+        last `history_turns` exchanges are kept. Raises ValueError for any other role.
+        """
+        msgs = []
+        for role, text in turns:
+            role = str(role).strip().lower()
+            if role not in ("user", "assistant"):
+                raise ValueError(f"role must be 'user' or 'assistant', not '{role}'")
+            text = str(text or "").strip()
+            if text:
+                msgs.append({"role": role, "content": self._clip(text) if role == "assistant" else text})
+        if not msgs:
+            return
+        history = self._history_for(conversation_id)
+        history += msgs
+        self._trim(history)
+
+    @staticmethod
+    def _clip(text: str) -> str:
+        # Long answers are clipped so code replies don't bloat every later home request.
+        return text if len(text) <= CLIP_CHARS else text[:CLIP_CHARS] + " …[clipped]"
+
+    def _trim(self, history: list[dict]) -> None:
+        # In place: a chat() running on this conversation holds the same list.
+        keep = 2 * max(self.history_turns, 0)
+        del history[:len(history) - keep]
+
+    def _history_for(self, cid: str) -> list[dict]:
+        """The conversation's history list, marked most recently used. With one Discord thread
+        per request, ids pile up forever, so the least recently used ones beyond
+        `max_conversations` are dropped (the cog can rebuild them with remember())."""
+        history = self._history.pop(cid, None)
+        if history is None:
+            history = []
+        self._history[cid] = history
+        while len(self._history) > max(self.max_conversations, 1):
+            old = next(iter(self._history))
+            del self._history[old]
+            lock = self._locks.get(old)
+            if lock is not None and not lock.locked():
+                del self._locks[old]
+        return history
 
     def thinking(self, conversation_id: str) -> bool:
         """Is thinking switched on for this conversation?"""
@@ -139,11 +201,14 @@ class HAAgent:
         # stay byte-identical between requests and Ollama can reuse its cached prompt.
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
         user_now = f"{user}\n[now: {now}]"
-        history = self._history.setdefault(cid, [])
+        history = self._history_for(cid)
         reply = Reply(text="", thought=think)
 
         if mode_name == "general":
-            await self.home.refresh()
+            try:
+                await self.home.refresh()
+            except HAError as e:   # routing can use the last known device names; don't fail "what's 2+2"
+                log.warning("device refresh for routing failed: %s", e)
             picked = route(text, self.home.device_words())
             if picked:
                 mode_name, reply.routed_by = picked, "keywords"
@@ -161,16 +226,21 @@ class HAAgent:
             # General mode handing off: restart the turn in the specialist mode (once).
             switch = next((c for c in calls if c.get("function", {}).get("name") == "switch_mode"), None)
             if switch and mode.name == "general":
-                args = switch["function"].get("arguments") or {}
-                if isinstance(args, str):
-                    args = json.loads(args or "{}")
-                target = str(args.get("mode", "")).lower()
+                args = self._args(switch["function"].get("arguments"))
+                target = str(args.get("mode", "")).lower() if isinstance(args, dict) else ""
                 if target in MODES and target != "general":
                     mode, reply.routed_by = MODES[target], "model"
                     messages = self._start(mode, history, user_now)
                     continue
 
-            if not calls or reply.tool_calls >= self.max_tool_calls:
+            if calls and reply.tool_calls >= self.max_tool_calls:
+                # Out of tool calls but the model still wants more: ask once more with no tools,
+                # so the answer reflects what actually happened instead of a blind "Done.".
+                messages.append({"role": "user", "content": "[Tool limit reached. Answer now from "
+                                 "the results above and say what was not done.]"})
+                msg = await self._ollama(messages, think, replace(mode, tools=[]))
+                calls = []
+            if not calls:
                 reply.text = (msg.get("content") or "").strip() or "Done."
                 break
             messages.append({"role": "assistant", "content": msg.get("content", ""), "tool_calls": calls})
@@ -182,11 +252,9 @@ class HAAgent:
 
         reply.mode = mode.name
         # Only the visible conversation is remembered (shared across modes, so "turn it back on"
-        # still makes sense after a switch). Long answers are clipped so code replies don't bloat
-        # every later home request.
-        remembered = reply.text if len(reply.text) <= 800 else reply.text[:800] + " …[clipped]"
-        history += [{"role": "user", "content": user}, {"role": "assistant", "content": remembered}]
-        del history[:-2 * self.history_turns]
+        # still makes sense after a switch).
+        history += [{"role": "user", "content": user}, {"role": "assistant", "content": self._clip(reply.text)}]
+        self._trim(history)
         reply.seconds = asyncio.get_running_loop().time() - t0
         return reply
 
@@ -207,18 +275,34 @@ class HAAgent:
         if mode.tools:
             body["tools"] = mode.tools
         async with self._http.post(f"{self.ollama_url}/api/chat", json=body) as r:
-            data = await r.json(content_type=None)
-            if r.status >= 400:
-                raise RuntimeError(f"Ollama error {r.status}: {data}")
-            return data["message"]
+            raw = await r.text()
+        # Errors aren't always JSON (a crashed runner answers in plain text), so parse carefully.
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if r.status >= 400 or not isinstance(data, dict) or "message" not in data:
+            detail = data.get("error", raw) if isinstance(data, dict) else raw
+            raise RuntimeError(f"Ollama error {r.status}: {str(detail)[:300]}")
+        return data["message"]
 
     # ---------- tools ----------
-    async def _run_tool(self, name: str, args: dict, confirm: ConfirmFn, reply: Reply) -> str:
+    @staticmethod
+    def _args(args) -> dict | None:
+        """Tool arguments as a dict; None when the model sent something that isn't a JSON object."""
         if isinstance(args, str):
             try:
-                args = json.loads(args)
+                args = json.loads(args or "{}")
             except ValueError:
-                return "error: arguments must be JSON"
+                return None
+        if args is None:
+            return {}
+        return args if isinstance(args, dict) else None
+
+    async def _run_tool(self, name: str, args: dict, confirm: ConfirmFn, reply: Reply) -> str:
+        args = self._args(args)
+        if args is None:
+            return "error: arguments must be a JSON object"
         try:
             if name == "status":
                 return await self._status(str(args.get("target", "")))
@@ -259,11 +343,10 @@ class HAAgent:
             close = self.catalog.closest_names(action)
             hint = f" Did you mean: {', '.join(close)}?" if close else " Call find first."
             return f"error: no action '{action}'.{hint}"
-        if isinstance(options, str):
-            try:
-                options = json.loads(options)
-            except ValueError:
-                return "error: options must be an object like {\"percentage\": 50}"
+        options = self._args(options)
+        if options is None:
+            return "error: options must be an object like {\"percentage\": 50}"
+        action = entry.name   # normalized: "Lock.Unlock " must still hit CONFIRM_ACTIONS
 
         unknown = [k for k in options if k not in entry.options]
         if unknown:
@@ -295,9 +378,17 @@ class HAAgent:
             return f"error: {action} needs a target (a device or area)."
 
         names = [self.home.name_of(t) for t in targets]
-        if action in CONFIRM_ACTIONS or entry.domain in CONFIRM_DOMAINS:
+        risky = (action in CONFIRM_ACTIONS or entry.domain in CONFIRM_DOMAINS
+                 or (action in GENERIC_OPENERS
+                     and any(t.split(".", 1)[0] in SECURITY_DOMAINS for t in targets)))
+        if risky:
             summary = f"{action} on {', '.join(names) or 'Home Assistant'}" + (f" with {options}" if options else "")
-            if not await confirm(summary):
+            try:
+                allowed = await confirm(summary) is True
+            except Exception:   # a broken confirm UI must never mean "yes"
+                log.exception("confirm() raised; treating it as declined")
+                allowed = False
+            if not allowed:
                 reply.actions.append(ActionRecord(action, names, options, False, "declined"))
                 return "The user declined this action. Do not retry it; say it was not done."
 
@@ -308,8 +399,13 @@ class HAAgent:
             reply.actions.append(ActionRecord(action, names, options, False, str(e)))
             return f"error: {e}"
 
-        await self.home.refresh(force=True)
         reply.actions.append(ActionRecord(action, names, options, True, "ok"))
+        try:
+            await self.home.refresh(force=True)
+        except HAError as e:
+            # The action already ran. Reporting an error here would make the model retry it.
+            log.warning("refresh after %s failed: %s", action, e)
+            return "done. (couldn't read the new state)"
         if isinstance(resp, dict) and "service_response" in resp:
             return "done. response: " + json.dumps(resp["service_response"])[:1500]
         after = "\n".join(self.home.line(t) for t in targets[:10])
