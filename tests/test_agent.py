@@ -211,8 +211,17 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
                                             max_tool_calls=2)
         reply = await agent.chat("c", "what's up", mode="home")
         self.assertEqual(reply.text, "Strip Light is off.")
-        self.assertEqual(reply.tool_calls, 2)
-        self.assertEqual(ollama.requests[-1][1].tools, [])   # last request offers no tools
+        self.assertEqual(reply.tool_calls, 2)                # the third call was refused, not run
+        refused = ollama.requests[-1][0][-1]
+        self.assertEqual(refused["role"], "tool")
+        self.assertIn("limit", refused["content"].lower())
+
+    async def test_model_that_never_stops_calling_tools_is_cut_off(self):
+        looping = calls(tool("status", target="Strip Light"))
+        agent, _, ollama = await make_agent(*[looping] * 30, max_tool_calls=2)
+        reply = await agent.chat("c", "what's up", mode="home")
+        self.assertLessEqual(len(ollama.requests), 2 + 3)
+        self.assertTrue(reply.text)
 
     async def test_malformed_switch_mode_arguments_do_not_crash(self):
         bad = {"role": "assistant", "content": "",
@@ -229,8 +238,36 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         agent, fake, ollama = await make_agent(weird, say("sorry"))
         await agent.chat("c", "x", mode="home")
         results = [m["content"] for m in ollama.requests[1][0] if m["role"] == "tool"]
-        self.assertTrue(all(r.startswith("error:") for r in results), results)
+        self.assertEqual(len(results), 2)
+        self.assertIn("malformed", results[0])               # status: not a JSON object
+        self.assertIn("valid dictionary", results[1])        # use: options isn't an object
         self.assertEqual(fake.calls, [])
+
+    async def test_general_hands_off_to_home_and_home_answers(self):
+        agent, fake, ollama = await make_agent(
+            calls(tool("switch_mode", mode="home")),
+            calls(tool("use", action="homeassistant.turn_off", target="Strip Light")), say("Off."))
+        reply = await agent.chat("c", "make it dark in here")   # no keywords: the model decides
+        self.assertEqual((reply.mode, reply.routed_by, reply.text), ("home", "model", "Off."))
+        self.assertEqual(fake.calls[0][0], "homeassistant.turn_off")
+        self.assertEqual(reply.tool_calls, 1)                   # the handoff isn't counted
+        self.assertEqual([r.mode for _, r in ollama.requests], ["general", "home", "home"])
+        home_sees = ollama.requests[1][0]
+        self.assertFalse(any(m["role"] == "tool" for m in home_sees))   # a clean restart
+
+    async def test_handoff_to_an_unknown_mode_stays_in_general(self):
+        agent, _, ollama = await make_agent(calls(tool("switch_mode", mode="cooking")), say("Pasta."))
+        reply = await agent.chat("c", "dinner idea?")
+        self.assertEqual((reply.mode, reply.text), ("general", "Pasta."))
+        self.assertIn("home", ollama.requests[1][0][-1]["content"])   # the error lists valid modes
+
+    async def test_thinking_is_returned_separately(self):
+        agent, _, _ = await make_agent({"role": "assistant", "content": "Blue light scatters.",
+                                        "thinking": "Rayleigh scattering..."})
+        reply = await agent.chat("c", "why is the sky blue", think=True, mode="code")
+        self.assertEqual(reply.text, "Blue light scatters.")
+        self.assertEqual(reply.thinking, "Rayleigh scattering...")
+        self.assertTrue(reply.thought)
 
     async def test_general_questions_work_while_home_assistant_is_down(self):
         agent, fake, _ = await make_agent(say("Paris."))

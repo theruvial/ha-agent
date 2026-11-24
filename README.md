@@ -10,6 +10,12 @@ the model sees three:
 
 Risky actions (restart, unlock, open covers, add-ons, backups, updates) wait for confirmation.
 
+Built on LangChain: `create_agent` runs the tool loop with `ChatOllama`, validates tool arguments
+and caps tool calls (`ToolCallLimitMiddleware`). One agent per mode (general / home / code, see
+`ha_agent/modes.py`), tool schemas in `ha_agent/tools.py`. The house-specific parts stay in
+`ha_agent/agent.py`: device lookup, confirmation, not repeating an action, and waiting for a
+device to report its new state before telling the model what happened.
+
 ## Run it
 ```powershell
 $env:HA_TOKEN = "<long-lived token from your HA profile → Security>"

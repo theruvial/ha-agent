@@ -23,6 +23,7 @@ Discord user ◀──reply + buttons── cog ◀─────────�
 
 1. Install the agent into the bot's Python environment (editable, so agent fixes apply straight away):
    `pip install -e C:\codingShit\ha-agent`. Dependencies: aiohttp (discord.py already has it),
+   `langchain` + `langchain-ollama` (the agent loop, since 2026-11-24),
    `ddgs` (DuckDuckGo search, no API key) and `truststore` (uses Windows' certificate store for HTTPS).
 2. Environment variables, read by `HAAgent()` when created:
 
@@ -154,7 +155,7 @@ actions). It does that by awaiting the `confirm` function the cog passes in. The
 | Exception | Meaning | Say |
 |---|---|---|
 | `HAError` | HA unreachable or the token was rejected | "Home Assistant isn't responding" (log the message) |
-| `aiohttp.ClientConnectorError` / `RuntimeError` starting with "Ollama" | Ollama isn't running | "The local model isn't running. Start Ollama on Golurk." |
+| `aiohttp.ClientConnectorError` / `RuntimeError` starting with "Ollama" (the agent turns LangChain/Ollama connection and server errors into this) | Ollama isn't running | "The local model isn't running. Start Ollama on Golurk." |
 | `asyncio.TimeoutError` | stuck | "That took too long, try again" |
 Log the full traceback; never send tracebacks or the token to Discord.
 

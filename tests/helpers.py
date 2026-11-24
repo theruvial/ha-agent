@@ -1,12 +1,18 @@
 """Shared test helpers: a fake Home Assistant (no network) and a scripted fake Ollama."""
 import copy
+import json
 import os
 import sys
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("HA_TOKEN", "fake")
 
 import fake_ha  # noqa: E402
+from langchain_core.language_models import BaseChatModel  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
+
 from ha_agent import HAAgent, HAError  # noqa: E402
 
 T = {"target": {"entity": {}}}
@@ -59,17 +65,66 @@ class FakeHA:
 
 
 class FakeOllama:
-    """Stands in for HAAgent._ollama. Each queued reply is a message dict, or a callable
-    (messages, mode) -> dict. When the queue runs out it answers "ok"."""
+    """Scripted stand-in for Qwen: makes LangChain chat models that answer from one shared queue.
+
+    Each queued reply is an Ollama-style message dict (see tool/calls/say below). When the queue
+    runs out it answers "ok". `requests` records (messages as dicts, request) per model call,
+    where request.tools is the list of tool names offered and request.mode the mode's name.
+    """
 
     def __init__(self, *replies):
         self.replies = list(replies)
         self.requests: list[tuple[list[dict], object]] = []
 
-    async def __call__(self, messages, think, mode):
-        self.requests.append((copy.deepcopy(messages), mode))
+    def model(self, mode, think):
+        return _FakeChat(owner=self, mode_name=mode.name)
+
+    def next(self, messages, mode_name, tools):
+        self.requests.append(([_as_dict(m) for m in messages],
+                              types.SimpleNamespace(mode=mode_name, tools=tools)))
         r = self.replies.pop(0) if self.replies else {"role": "assistant", "content": "ok"}
-        return r(messages, mode) if callable(r) else r
+        return _as_ai(r)
+
+
+class _FakeChat(BaseChatModel):
+    owner: object
+    mode_name: str
+    tools: list = []
+
+    @property
+    def _llm_type(self):
+        return "fake"
+
+    def bind_tools(self, tools, **kwargs):
+        return self.model_copy(update={"tools": [getattr(t, "name", None) or t["function"]["name"]
+                                                 for t in tools]})
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        msg = self.owner.next(messages, self.mode_name, self.tools)
+        return ChatResult(generations=[ChatGeneration(message=msg)])
+
+
+def _as_dict(m) -> dict:
+    role = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}[m.type]
+    return {"role": role, "content": m.content, **({"name": m.name} if role == "tool" else {})}
+
+
+def _as_ai(r: dict) -> AIMessage:
+    good, bad = [], []
+    for i, c in enumerate(r.get("tool_calls") or []):
+        fn, cid = c["function"], f"call_{id(r)}_{i}"
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        if isinstance(args, dict):
+            good.append({"name": fn["name"], "args": args, "id": cid})
+        else:   # what ChatOllama reports for arguments that aren't a JSON object
+            bad.append({"name": fn["name"], "args": str(fn.get("arguments")), "id": cid, "error": "bad args"})
+    return AIMessage(r.get("content", ""), tool_calls=good, invalid_tool_calls=bad,
+                     additional_kwargs={"reasoning_content": r["thinking"]} if r.get("thinking") else {})
 
 
 def tool(name, **arguments):
@@ -92,5 +147,5 @@ async def make_agent(*replies, **kwargs) -> tuple[HAAgent, FakeHA, FakeOllama]:
     await agent.start()
     agent.settle_seconds, agent.settle_poll = 0.3, 0.05
     ollama = FakeOllama(*replies)
-    agent._ollama = ollama
+    agent._make_model = ollama.model
     return agent, fake, ollama

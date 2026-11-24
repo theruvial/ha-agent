@@ -1,21 +1,36 @@
-"""The agent: modes (general / home / code), tiny prompts, and a tool loop over Ollama."""
+"""The agent: modes (general / home / code) on LangChain's create_agent, with Qwen on Ollama.
+
+LangChain runs the tool loop, validates tool arguments and enforces the tool-call limit. What
+stays here is house-specific: device lookup, confirming risky actions, not repeating an action,
+and waiting for a device to report its new state.
+"""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import os
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Awaitable, Callable
 
 import aiohttp
+import httpx
+import ollama
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain.tools import ToolRuntime
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.tools import StructuredTool
+from langchain_ollama import ChatOllama
 
 from . import web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
 from .modes import DEFAULT_MODE, MODES, Mode, route
+from .tools import SPECS
 
 # Actions that change physical security or HA itself: the agent asks before running them.
 CONFIRM_ACTIONS = {
@@ -60,6 +75,29 @@ async def _deny(_: str) -> bool:
     return False
 
 
+@dataclass
+class Turn:
+    """Per-message context the tools see (LangChain ToolRuntime.context)."""
+    confirm: ConfirmFn
+    reply: Reply
+    switch_to: str | None = None   # set by switch_mode
+
+
+async def _ready(value: str) -> str:
+    return value
+
+
+def _to_lc(m: dict) -> BaseMessage:
+    return HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"])
+
+
+def _text(msg: BaseMessage) -> str:
+    c = msg.content
+    if isinstance(c, list):   # content blocks
+        c = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in c)
+    return str(c or "").strip()
+
+
 def _repeat_safe(service: str) -> bool:
     """Services where running the identical call twice can't do more than once.
     (toggle, volume_up, increase_speed... are left out: repeating those is meaningful.)"""
@@ -92,6 +130,8 @@ class HAAgent:
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
         self._http: aiohttp.ClientSession | None = None
+        self._tools = self._build_tools()
+        self._agents: dict[tuple[str, bool], object] = {}   # (mode, think) -> compiled agent
 
     # ---------- lifecycle ----------
     async def start(self) -> None:
@@ -187,7 +227,7 @@ class HAAgent:
         self._mode[conversation_id] = name
         return name
 
-    # ---------- the loop ----------
+    # ---------- the loop (LangChain create_agent) ----------
     async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
                    speaker: str | None = None, think: bool | None = None,
                    mode: str | None = None) -> Reply:
@@ -214,9 +254,9 @@ class HAAgent:
         # The clock goes at the very end of the newest message, so the system prompt and history
         # stay byte-identical between requests and Ollama can reuse its cached prompt.
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
-        user_now = f"{user}\n[now: {now}]"
         history = self._history_for(cid)
         reply = Reply(text="", thought=think)
+        turn = Turn(confirm=confirm, reply=reply)
 
         if mode_name == "general":
             try:
@@ -227,44 +267,32 @@ class HAAgent:
             if picked:
                 mode_name, reply.routed_by = picked, "keywords"
 
-        thoughts: list[str] = []
-        mode = MODES[mode_name]
-        messages = self._start(mode, history, user_now)
-        while True:
-            msg = await self._ollama(messages, think, mode)
-            if msg.get("thinking"):
-                thoughts.append(msg["thinking"].strip())
-                reply.thinking = "\n\n".join(thoughts)
-            calls = msg.get("tool_calls") or []
-
-            # General mode handing off: restart the turn in the specialist mode (once).
-            switch = next((c for c in calls if c.get("function", {}).get("name") == "switch_mode"), None)
-            if switch and mode.name == "general":
-                args = self._args(switch["function"].get("arguments"))
-                target = str(args.get("mode", "")).lower() if isinstance(args, dict) else ""
-                if target in MODES and target != "general":
-                    mode, reply.routed_by = MODES[target], "model"
-                    messages = self._start(mode, history, user_now)
-                    continue
-
-            if calls and reply.tool_calls >= self.max_tool_calls:
-                # Out of tool calls but the model still wants more: ask once more with no tools,
-                # so the answer reflects what actually happened instead of a blind "Done.".
-                messages.append({"role": "user", "content": "[Tool limit reached. Answer now from "
-                                 "the results above and say what was not done.]"})
-                msg = await self._ollama(messages, think, replace(mode, tools=[]))
-                calls = []
-            if not calls:
-                reply.text = (msg.get("content") or "").strip() or "Done."
+        start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
+        messages = start
+        for _ in range(3):   # a handoff, or one retry after a broken call; never a loop
+            result = await self._invoke(self._agent(mode_name, think), messages, turn)
+            last = result["messages"][-1]
+            if isinstance(last, ToolMessage) and last.name == "switch_mode":
+                if turn.switch_to:      # handoff: answer the same message in the specialist mode
+                    mode_name, reply.routed_by, turn.switch_to = turn.switch_to, "model", None
+                    messages = start
+                else:                   # invalid mode: let general see the error and carry on
+                    messages = result["messages"]
+            elif isinstance(last, AIMessage) and last.invalid_tool_calls and not _text(last):
+                # Only unparseable tool calls: LangChain stops there with no answer. Say so once.
+                names = ", ".join(c.get("name") or "?" for c in last.invalid_tool_calls)
+                messages = result["messages"] + [HumanMessage(
+                    f"[Your call to {names} had arguments that weren't a JSON object. "
+                    "Fix the call, or answer without it.]")]
+            else:
                 break
-            messages.append({"role": "assistant", "content": msg.get("content", ""), "tool_calls": calls})
-            for call in calls:
-                fn = call.get("function", {})
-                reply.tool_calls += 1
-                result = await self._run_tool(fn.get("name", ""), fn.get("arguments") or {}, confirm, reply)
-                messages.append({"role": "tool", "tool_name": fn.get("name", ""), "content": result})
 
-        reply.mode = mode.name
+        new = result["messages"][len(messages):]
+        reply.thinking = "\n\n".join(
+            m.additional_kwargs["reasoning_content"].strip() for m in new
+            if isinstance(m, AIMessage) and m.additional_kwargs.get("reasoning_content"))
+        reply.text = _text(result["messages"][-1]) or "Done."
+        reply.mode = mode_name
         # Only the visible conversation is remembered (shared across modes, so "turn it back on"
         # still makes sense after a switch).
         history += [{"role": "user", "content": user}, {"role": "assistant", "content": self._clip(reply.text)}]
@@ -272,38 +300,97 @@ class HAAgent:
         reply.seconds = asyncio.get_running_loop().time() - t0
         return reply
 
-    @staticmethod
-    def _start(mode: Mode, history: list[dict], user_now: str) -> list[dict]:
-        return [{"role": "system", "content": mode.system}, *history, {"role": "user", "content": user_now}]
+    async def _invoke(self, agent, messages: list, turn: Turn) -> dict:
+        """Run a LangChain agent, turning Ollama failures into the errors callers expect."""
+        try:
+            return await agent.ainvoke({"messages": messages}, context=turn)
+        except ollama.ResponseError as e:
+            raise RuntimeError(f"Ollama error {e.status_code}: {str(e.error)[:300]}") from e
+        except (httpx.ConnectError, ConnectionError) as e:
+            raise RuntimeError(f"Ollama isn't reachable at {self.ollama_url}: {e}") from e
+
+    def _make_model(self, mode: Mode, think: bool) -> BaseChatModel:
+        """The chat model for one mode. Tests replace this with a fake."""
+        # think, tools and temperature are per-request in Ollama: none of them reloads the model.
+        # reasoning must be an explicit False: None lets Qwen think by default (about 3x slower).
+        return ChatOllama(model=self.model, base_url=self.ollama_url, temperature=mode.temperature,
+                          reasoning=think, keep_alive="30m")
+
+    def _agent(self, mode_name: str, think: bool):
+        """One compiled LangChain agent per (mode, thinking), built on first use."""
+        key = (mode_name, think)
+        if key not in self._agents:
+            mode = MODES[mode_name]
+            self._agents[key] = create_agent(
+                self._make_model(mode, think),
+                tools=[self._tools[n] for n in mode.tools],
+                system_prompt=mode.system,
+                context_schema=Turn,
+                middleware=[
+                    # Past the limit, tool calls are refused with a message and the model answers
+                    # from what it has (instead of a blind "Done.").
+                    ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
+                    # Backstop for a model that keeps asking for refused tools.
+                    ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
+                ],
+            )
+        return self._agents[key]
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300))
         return self._http
 
-    async def _ollama(self, messages: list[dict], think: bool, mode: Mode) -> dict:
-        self._session()
-        # think, tools and temperature are per-request: changing them never reloads the model.
-        body = {"model": self.model, "messages": messages, "stream": False,
-                "think": think, "keep_alive": "30m", "options": {"temperature": mode.temperature}}
-        if mode.tools:
-            body["tools"] = mode.tools
-        async with self._http.post(f"{self.ollama_url}/api/chat", json=body) as r:
-            raw = await r.text()
-        # Errors aren't always JSON (a crashed runner answers in plain text), so parse carefully.
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            data = None
-        if r.status >= 400 or not isinstance(data, dict) or "message" not in data:
-            detail = data.get("error", raw) if isinstance(data, dict) else raw
-            raise RuntimeError(f"Ollama error {r.status}: {str(detail)[:300]}")
-        return data["message"]
-
     # ---------- tools ----------
+    def _build_tools(self) -> dict[str, StructuredTool]:
+        """LangChain tools bound to this agent. Names, descriptions and schemas: tools.SPECS.
+
+        Each tool gets the message's Turn (confirm function + Reply) through ToolRuntime.
+        """
+        async def status(target: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, self._status(target))
+
+        async def find(what: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, _ready(self._find(what)))
+
+        async def use(action: str, runtime: ToolRuntime, target: str | None = None,
+                      options: dict | None = None) -> str:
+            turn = runtime.context
+            return await self._counted(runtime, self._use(action, target, options or {},
+                                                          turn.confirm, turn.reply))
+
+        async def web_search(query: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, web.web_search(query))
+
+        async def open_url(url: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, web.open_url(url, self._session()))
+
+        async def calc(expression: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, _ready(web.calc(expression)))
+
+        async def switch_mode(mode: str, runtime: ToolRuntime) -> str:
+            runtime.context.switch_to = mode
+            return f"switching to {mode}"
+
+        fns = {"status": status, "find": find, "use": use, "web_search": web_search,
+               "open_url": open_url, "calc": calc, "switch_mode": switch_mode}
+        return {name: StructuredTool.from_function(
+                    coroutine=fns[name], name=name, description=desc, args_schema=schema,
+                    # switch_mode ends general's run; _chat restarts the message in the new mode.
+                    return_direct=(name == "switch_mode"))
+                for name, (desc, schema) in SPECS.items()}
+
+    @staticmethod
+    async def _counted(runtime: ToolRuntime, work: Awaitable[str]) -> str:
+        runtime.context.reply.tool_calls += 1
+        try:
+            return await work
+        except HAError as e:
+            return f"error: {e}"
+
     @staticmethod
     def _args(args) -> dict | None:
-        """Tool arguments as a dict; None when the model sent something that isn't a JSON object."""
+        """Tool options as a dict; None when the model sent something that isn't a JSON object."""
         if isinstance(args, str):
             try:
                 args = json.loads(args or "{}")
@@ -312,28 +399,6 @@ class HAAgent:
         if args is None:
             return {}
         return args if isinstance(args, dict) else None
-
-    async def _run_tool(self, name: str, args: dict, confirm: ConfirmFn, reply: Reply) -> str:
-        args = self._args(args)
-        if args is None:
-            return "error: arguments must be a JSON object"
-        try:
-            if name == "status":
-                return await self._status(str(args.get("target", "")))
-            if name == "find":
-                return self._find(str(args.get("what", "")))
-            if name == "use":
-                return await self._use(str(args.get("action", "")), args.get("target"),
-                                       args.get("options") or {}, confirm, reply)
-            if name == "web_search":
-                return await web.web_search(str(args.get("query", "")))
-            if name == "open_url":
-                return await web.open_url(str(args.get("url", "")), self._session())
-            if name == "calc":
-                return web.calc(str(args.get("expression", "")))
-            return f"error: no tool '{name}'."
-        except HAError as e:
-            return f"error: {e}"
 
     async def _status(self, target: str) -> str:
         await self.home.refresh()

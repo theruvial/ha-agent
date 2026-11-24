@@ -7,9 +7,11 @@ import aiohttp
 from aiohttp import web as aweb
 
 import helpers  # noqa: F401  (sets HA_TOKEN / sys.path)
-from ha_agent import HAAgent, HAError, web
+from langchain_core.messages import HumanMessage
+
+from ha_agent import HAAgent, HAError, Reply, web
+from ha_agent.agent import Turn
 from ha_agent.ha import HAClient
-from ha_agent.modes import MODES
 
 SECRET = "not-a-real-token-123"
 
@@ -68,6 +70,14 @@ class HAClientErrors(unittest.IsolatedAsyncioTestCase):
 
 
 class OllamaErrors(unittest.IsolatedAsyncioTestCase):
+    async def test_ollama_not_running_becomes_runtime_error(self):
+        agent = HAAgent(ha_token="fake", ollama_url="http://127.0.0.1:9")   # nothing listens there
+        with self.assertRaises(RuntimeError) as cm:
+            await agent._invoke(agent._agent("code", False), [HumanMessage("hi")],
+                                Turn(confirm=None, reply=Reply("")))
+        self.assertTrue(str(cm.exception).startswith("Ollama"))
+        await agent.close()
+
     async def test_plain_text_error_becomes_runtime_error(self):
         async def boom(_):
             return aweb.Response(status=500, text="CUDA out of memory")
@@ -75,7 +85,8 @@ class OllamaErrors(unittest.IsolatedAsyncioTestCase):
         async with LocalServer([aweb.post("/api/chat", boom)]) as srv:
             agent = HAAgent(ha_token="fake", ollama_url=srv.url)
             with self.assertRaises(RuntimeError) as cm:
-                await agent._ollama([{"role": "user", "content": "hi"}], False, MODES["code"])
+                await agent._invoke(agent._agent("code", False), [HumanMessage("hi")],
+                                    Turn(confirm=None, reply=Reply("")))
             self.assertTrue(str(cm.exception).startswith("Ollama"))
             self.assertIn("CUDA out of memory", str(cm.exception))
             await agent.close()
