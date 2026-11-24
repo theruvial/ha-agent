@@ -90,6 +90,7 @@ async def make_agent(*replies, **kwargs) -> tuple[HAAgent, FakeHA, FakeOllama]:
     agent.ha = fake
     agent.home.ha = fake
     await agent.start()
+    agent.settle_seconds, agent.settle_poll = 0.3, 0.05
     ollama = FakeOllama(*replies)
     agent._ollama = ollama
     return agent, fake, ollama

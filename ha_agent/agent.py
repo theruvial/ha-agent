@@ -60,6 +60,18 @@ async def _deny(_: str) -> bool:
     return False
 
 
+def _repeat_safe(service: str) -> bool:
+    """Services where running the identical call twice can't do more than once.
+    (toggle, volume_up, increase_speed... are left out: repeating those is meaningful.)"""
+    return (service in ("turn_on", "turn_off", "lock", "unlock", "open_cover", "close_cover",
+                        "volume_set", "volume_mute", "media_pause", "media_play", "media_stop")
+            or service.startswith(("set_", "select_")))
+
+
+def _expected_state(service: str) -> str | None:
+    return {"turn_on": "on", "turn_off": "off"}.get(service)
+
+
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
@@ -73,6 +85,8 @@ class HAAgent:
         self.history_turns = history_turns
         self.max_tool_calls = max_tool_calls
         self.max_conversations = max_conversations
+        self.settle_seconds = 3.0   # how long to wait for devices to report a new state after an action
+        self.settle_poll = 0.3
         self._history: dict[str, list[dict]] = {}   # oldest-used first (see _history_for)
         self._locks: dict[str, asyncio.Lock] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
@@ -378,6 +392,11 @@ class HAAgent:
             return f"error: {action} needs a target (a device or area)."
 
         names = [self.home.name_of(t) for t in targets]
+        if _repeat_safe(entry.service) and any(
+                a.ok and a.action.split(".", 1)[-1] == entry.service and a.targets == names
+                and a.options == options for a in reply.actions):
+            return ("already done earlier in this message; Home Assistant accepted it. "
+                    "Do not run it again. Devices can take a few seconds to report the new state.")
         risky = (action in CONFIRM_ACTIONS or entry.domain in CONFIRM_DOMAINS
                  or (action in GENERIC_OPENERS
                      and any(t.split(".", 1)[0] in SECURITY_DOMAINS for t in targets)))
@@ -392,6 +411,7 @@ class HAAgent:
                 reply.actions.append(ActionRecord(action, names, options, False, "declined"))
                 return "The user declined this action. Do not retry it; say it was not done."
 
+        before = self.home.snapshot(targets)
         try:
             resp = await self.ha.call(entry.domain, entry.service, data,
                                       want_response=entry.response != "none")
@@ -400,13 +420,39 @@ class HAAgent:
             return f"error: {e}"
 
         reply.actions.append(ActionRecord(action, names, options, True, "ok"))
+        if isinstance(resp, dict) and "service_response" in resp:
+            return "done. response: " + json.dumps(resp["service_response"])[:1500]
         try:
-            await self.home.refresh(force=True)
+            # HA answers as soon as it has sent the command; many lights and plugs report their
+            # new state a moment later. Showing the old "on" right away made the model think the
+            # call failed and send it again (4x for one "turn off my lights").
+            settled = await self._settle(targets, before, _expected_state(entry.service))
         except HAError as e:
             # The action already ran. Reporting an error here would make the model retry it.
             log.warning("refresh after %s failed: %s", action, e)
             return "done. (couldn't read the new state)"
-        if isinstance(resp, dict) and "service_response" in resp:
-            return "done. response: " + json.dumps(resp["service_response"])[:1500]
+        if not targets:
+            return "done."
+        if not settled:
+            return ("done. Home Assistant accepted it, but the device hasn't reported its new state "
+                    "yet (that can take a few seconds). Do not run it again; tell the user it was sent.")
         after = "\n".join(self.home.line(t) for t in targets[:10])
-        return "done." + (f" now:\n{after}" if after else "")
+        return f"done. now:\n{after}"
+
+    async def _settle(self, targets: list[str], before: dict, expected: str | None) -> bool:
+        """Re-read states until a target changed, for up to `settle_seconds`.
+
+        Returns True when the shown state can be trusted: something changed, or nothing was
+        expected to change (e.g. turning off what was already off).
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.settle_seconds
+        while True:
+            await self.home.refresh(force=True)
+            if not targets or self.home.snapshot(targets) != before:
+                return True
+            if expected and all(self.home.state_of(t) == expected for t in targets):
+                return True     # already in the asked-for state before the call
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(self.settle_poll)

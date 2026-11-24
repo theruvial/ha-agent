@@ -150,6 +150,61 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         tool_msg = ollama.requests[1][0][-1]
         self.assertTrue(tool_msg["content"].startswith("done"), tool_msg)
 
+    async def test_slow_device_is_not_reported_as_unchanged(self):
+        # Real lights report their new state after HA has answered. The old "now: ... on" made
+        # the model resend turn_off (4 times in Thea's log).
+        agent, fake, ollama = await make_agent(
+            calls(tool("use", action="homeassistant.turn_off", target="Bedroom Lights")), say("Off."))
+        async def call_without_state_change(domain, service, data, want_response=False):
+            fake.calls.append((f"{domain}.{service}", sorted(data["entity_id"]), {}))
+            return []
+
+        fake.call = call_without_state_change
+        await agent.chat("c", "turn off my lights", mode="home")
+        result = ollama.requests[1][0][-1]["content"]
+        self.assertIn("hasn't reported its new state", result)
+        self.assertIn("Do not run it again", result)
+        self.assertNotIn(": on", result)
+
+    async def test_state_that_arrives_late_is_waited_for(self):
+        agent, fake, ollama = await make_agent(
+            calls(tool("use", action="homeassistant.turn_off", target="Bedroom Lights")), say("Off."))
+        reads = {"n": 0}
+        real_states = fake.states
+
+        async def late_states():
+            reads["n"] += 1
+            states = await real_states()
+            if reads["n"] >= 3:     # the light reports "off" on the third read after the call
+                for s in states:
+                    if s["entity_id"] == "light.bedroom_lights":
+                        s["state"] = "off"
+            return states
+
+        async def call_only(domain, service, data, want_response=False):
+            fake.calls.append((f"{domain}.{service}", sorted(data["entity_id"]), {}))
+            reads["n"] = 0
+            return []
+
+        fake.call, fake.states = call_only, late_states
+        await agent.chat("c", "turn off my lights", mode="home")
+        result = ollama.requests[1][0][-1]["content"]
+        self.assertIn("Bedroom Lights [light.bedroom_lights]: off", result)
+
+    async def test_identical_repeat_in_one_message_is_not_sent_again(self):
+        off = tool("use", action="homeassistant.turn_off", target="Bedroom Lights")
+        agent, fake, ollama = await make_agent(calls(off), calls(off), calls(off), say("Off."))
+        reply = await agent.chat("c", "turn off my lights", mode="home")
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(reply.actions), 1)
+        self.assertIn("already done", ollama.requests[2][0][-1]["content"])
+
+    async def test_repeatable_actions_still_repeat(self):
+        toggle = tool("use", action="homeassistant.toggle", target="Strip Light")
+        agent, fake, _ = await make_agent(calls(toggle), calls(toggle), say("ok"))
+        await agent.chat("c", "toggle it twice", mode="home")
+        self.assertEqual(len(fake.calls), 2)
+
     async def test_tool_limit_ends_with_a_real_answer_not_done(self):
         looping = calls(tool("status", target="Strip Light"))
         agent, _, ollama = await make_agent(looping, looping, looping, say("Strip Light is off."),

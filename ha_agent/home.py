@@ -67,6 +67,11 @@ class Home:
                     out.add(w)
         return out
 
+    def snapshot(self, entity_ids: list[str]) -> dict:
+        """State + attributes of these entities, to notice when an action has taken effect."""
+        return {e: (self.state_of(e), dict(self._states.get(e, {}).get("attributes") or {}))
+                for e in entity_ids}
+
     def state_of(self, entity_id: str) -> str:
         return self._states.get(entity_id, {}).get("state", "unknown")
 
