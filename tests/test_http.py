@@ -9,7 +9,7 @@ from aiohttp import web as aweb
 import helpers  # noqa: F401  (sets HA_TOKEN / sys.path)
 from langchain_core.messages import HumanMessage
 
-from ha_agent import HAAgent, HAError, Reply, web
+from ha_agent import HAAgent, HAError, LLMError, Reply, web
 from ha_agent.agent import Turn
 from ha_agent.ha import HAClient
 
@@ -90,6 +90,62 @@ class OllamaErrors(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(str(cm.exception).startswith("Ollama"))
             self.assertIn("CUDA out of memory", str(cm.exception))
             await agent.close()
+
+
+class StrataServer(unittest.IsolatedAsyncioTestCase):
+    """The default model server: OpenAI-compatible (Strata), chosen by a URL ending in /v1."""
+
+    def test_default_is_strata(self):
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("HA_AGENT_LLM_URL", None)
+            env.pop("OLLAMA_URL", None)
+            agent = HAAgent(ha_token="fake")
+        self.assertEqual(agent.llm_url, "http://127.0.0.1:8080/v1")
+        self.assertTrue(agent.openai_api)
+        self.assertEqual(agent.ollama_url, agent.llm_url)   # old attribute name still works
+
+    def test_old_ollama_url_argument_still_picks_ollama(self):
+        agent = HAAgent(ha_token="fake", ollama_url="http://localhost:11434")
+        self.assertFalse(agent.openai_api)
+
+    async def test_server_down_is_llm_error(self):
+        agent = HAAgent(ha_token="fake", llm_url="http://127.0.0.1:9/v1")   # nothing listens there
+        with self.assertRaises(LLMError) as cm:
+            await agent._invoke(agent._agent("code", False), [HumanMessage("hi")],
+                                Turn(confirm=None, reply=Reply("")))
+        self.assertTrue(str(cm.exception).startswith("Model server"))
+        await agent.close()
+
+    async def test_server_error_is_llm_error(self):
+        async def boom(_):
+            return aweb.json_response({"error": {"message": "engine stopped"}}, status=500)
+
+        async with LocalServer([aweb.post("/v1/chat/completions", boom)]) as srv:
+            agent = HAAgent(ha_token="fake", llm_url=srv.url + "/v1")
+            with self.assertRaises(LLMError) as cm:
+                await agent._invoke(agent._agent("code", False), [HumanMessage("hi")],
+                                    Turn(confirm=None, reply=Reply("")))
+            self.assertIn("engine stopped", str(cm.exception))
+            await agent.close()
+
+    async def test_thinking_flag_sent_and_reasoning_kept(self):
+        seen = []
+
+        async def chat(request):
+            seen.append(await request.json())
+            return aweb.json_response({
+                "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "4", "reasoning_content": "2+2 is 4"}}]})
+
+        async with LocalServer([aweb.post("/v1/chat/completions", chat)]) as srv:
+            agent = HAAgent(ha_token="fake", llm_url=srv.url + "/v1")
+            agent.catalog = object()   # skip HA start-up; code mode uses no HA tools
+            reply = await agent.chat("c", "what's 2+2", mode="code", think=True)
+            await agent.close()
+        self.assertEqual(seen[0]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(reply.text, "4")
+        self.assertEqual(reply.thinking, "2+2 is 4")
 
 
 class OpenUrl(unittest.IsolatedAsyncioTestCase):

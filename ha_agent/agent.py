@@ -1,4 +1,7 @@
-"""The agent: modes (general / home / code) on LangChain's create_agent, with Qwen on Ollama.
+"""The agent: modes (general / home / code) on LangChain's create_agent, with a local Qwen.
+
+The model server is Strata (OpenAI-compatible, the default) or Ollama: a URL ending in /v1 is
+spoken to as OpenAI, anything else as Ollama.
 
 LangChain runs the tool loop, validates tool arguments and enforces the tool-call limit. What
 stays here is house-specific: device lookup, confirming risky actions, not repeating an action,
@@ -17,6 +20,7 @@ from typing import Awaitable, Callable
 import aiohttp
 import httpx
 import ollama
+import openai
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
 from langchain.tools import ToolRuntime
@@ -24,6 +28,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 
 from . import web
 from .catalog import Catalog
@@ -110,16 +115,48 @@ def _expected_state(service: str) -> str | None:
     return {"turn_on": "on", "turn_off": "off"}.get(service)
 
 
+DEFAULT_LLM_URL = "http://127.0.0.1:8080/v1"     # Strata
+DEFAULT_MODEL = "qwen3.8-flash-next-gyro-gyro-s"   # what Strata reports; it serves whatever it loaded
+
+
+class LLMError(RuntimeError):
+    """The model server is down or answered with an error. Message starts with "Model server"
+    (Strata / OpenAI-compatible) or "Ollama"."""
+
+
+class _ReasoningChatOpenAI(ChatOpenAI):
+    """ChatOpenAI that keeps the server's thinking text.
+
+    Stock langchain-openai drops non-standard response fields; Strata (like llama.cpp and vLLM)
+    returns the thinking as `reasoning_content` beside the answer. It goes into
+    additional_kwargs["reasoning_content"], where ChatOllama puts it too.
+    """
+    def _create_chat_result(self, response, generation_info=None):
+        result = super()._create_chat_result(response, generation_info)
+        data = response if isinstance(response, dict) else response.model_dump()
+        for gen, choice in zip(result.generations, data.get("choices") or []):
+            msg = choice.get("message") or {}
+            text = msg.get("reasoning_content") or msg.get("reasoning")
+            if isinstance(text, str) and text.strip():
+                gen.message.additional_kwargs["reasoning_content"] = text
+        return result
+
+
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
-                 history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500):
+                 history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500,
+                 llm_url: str | None = None):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
         self.catalog: Catalog | None = None
-        self.ollama_url = (ollama_url or os.environ.get("OLLAMA_URL", "http://localhost:11434")).rstrip("/")
-        self.model = model or os.environ.get("HA_AGENT_MODEL", "qwen3.5-4b")
+        # llm_url is the model server; ollama_url is its old name and still works.
+        self.llm_url = (llm_url or ollama_url or os.environ.get("HA_AGENT_LLM_URL")
+                        or os.environ.get("OLLAMA_URL") or DEFAULT_LLM_URL).rstrip("/")
+        self.ollama_url = self.llm_url
+        self.openai_api = self.llm_url.endswith("/v1")
+        self.model = model or os.environ.get("HA_AGENT_MODEL", DEFAULT_MODEL)
         self.history_turns = history_turns
         self.max_tool_calls = max_tool_calls
         self.max_conversations = max_conversations
@@ -301,19 +338,30 @@ class HAAgent:
         return reply
 
     async def _invoke(self, agent, messages: list, turn: Turn) -> dict:
-        """Run a LangChain agent, turning Ollama failures into the errors callers expect."""
+        """Run a LangChain agent, turning model-server failures into LLMError."""
         try:
             return await agent.ainvoke({"messages": messages}, context=turn)
+        except openai.APIConnectionError as e:   # includes timeouts
+            raise LLMError(f"Model server isn't reachable at {self.llm_url}: {e}") from e
+        except openai.APIStatusError as e:
+            raise LLMError(f"Model server error {e.status_code}: {str(e.message)[:300]}") from e
         except ollama.ResponseError as e:
-            raise RuntimeError(f"Ollama error {e.status_code}: {str(e.error)[:300]}") from e
+            raise LLMError(f"Ollama error {e.status_code}: {str(e.error)[:300]}") from e
         except (httpx.ConnectError, ConnectionError) as e:
-            raise RuntimeError(f"Ollama isn't reachable at {self.ollama_url}: {e}") from e
+            raise LLMError(f"Ollama isn't reachable at {self.llm_url}: {e}") from e
 
     def _make_model(self, mode: Mode, think: bool) -> BaseChatModel:
         """The chat model for one mode. Tests replace this with a fake."""
-        # think, tools and temperature are per-request in Ollama: none of them reloads the model.
-        # reasoning must be an explicit False: None lets Qwen think by default (about 3x slower).
-        return ChatOllama(model=self.model, base_url=self.ollama_url, temperature=mode.temperature,
+        # think, tools and temperature are per-request on both servers: none of them reloads the model.
+        if self.openai_api:
+            # Qwen's chat template reads enable_thinking; it must be an explicit False or Qwen
+            # thinks by default (about 3x slower). Strata takes any API key.
+            return _ReasoningChatOpenAI(
+                model=self.model, base_url=self.llm_url, temperature=mode.temperature,
+                api_key=os.environ.get("HA_AGENT_LLM_KEY") or "not-needed",
+                timeout=300, max_retries=1,
+                extra_body={"chat_template_kwargs": {"enable_thinking": think}})
+        return ChatOllama(model=self.model, base_url=self.llm_url, temperature=mode.temperature,
                           reasoning=think, keep_alive="30m")
 
     def _agent(self, mode_name: str, think: bool):

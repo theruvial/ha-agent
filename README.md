@@ -1,6 +1,6 @@
 # ha-agent
 
-A small Home Assistant agent for local Qwen3.5-4B (via Ollama). Instead of 45 big MCP tools,
+A small Home Assistant agent for a local Qwen model, served by Strata (OpenAI-compatible) or Ollama. Instead of 45 big MCP tools,
 the model sees three:
 
 - `status(target)`: short state lines for a device or area
@@ -10,7 +10,7 @@ the model sees three:
 
 Risky actions (restart, unlock, open covers, add-ons, backups, updates) wait for confirmation.
 
-Built on LangChain: `create_agent` runs the tool loop with `ChatOllama`, validates tool arguments
+Built on LangChain: `create_agent` runs the tool loop with `ChatOpenAI` against Strata (or `ChatOllama`), validates tool arguments
 and caps tool calls (`ToolCallLimitMiddleware`). One agent per mode (general / home / code, see
 `ha_agent/modes.py`), tool schemas in `ha_agent/tools.py`. The house-specific parts stay in
 `ha_agent/agent.py`: device lookup, confirmation, not repeating an action, and waiting for a
