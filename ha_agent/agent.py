@@ -1,0 +1,316 @@
+"""The agent: modes (general / home / code), tiny prompts, and a tool loop over Ollama."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Awaitable, Callable
+
+import aiohttp
+
+from . import web
+from .catalog import Catalog
+from .ha import HAClient, HAError
+from .home import Home
+from .modes import DEFAULT_MODE, MODES, Mode, route
+
+# Actions that change physical security or HA itself: the agent asks before running them.
+CONFIRM_ACTIONS = {
+    "lock.unlock", "lock.open", "alarm_control_panel.alarm_disarm",
+    "homeassistant.restart", "homeassistant.stop", "homeassistant.reload_all",
+    "cover.open_cover",  # garage doors are covers
+}
+CONFIRM_DOMAINS = {"hassio", "backup", "update", "recorder", "system_log"}
+
+ConfirmFn = Callable[[str], Awaitable[bool]]
+
+
+@dataclass
+class ActionRecord:
+    action: str
+    targets: list[str]
+    options: dict
+    ok: bool
+    result: str
+
+
+@dataclass
+class Reply:
+    text: str
+    actions: list[ActionRecord] = field(default_factory=list)
+    tool_calls: int = 0
+    seconds: float = 0.0
+    thought: bool = False          # whether thinking was on for this reply
+    thinking: str = ""             # the model's reasoning, if it thought (not part of `text`)
+    mode: str = ""                 # mode that produced the answer: "general" | "home" | "code"
+    routed_by: str = ""            # how general mode picked it: "keywords" | "model" | "" (not routed)
+
+
+async def _deny(_: str) -> bool:
+    return False
+
+
+class HAAgent:
+    def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
+                 ollama_url: str | None = None, model: str | None = None,
+                 history_turns: int = 6, max_tool_calls: int = 8):
+        self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
+                           ha_token or os.environ["HA_TOKEN"])
+        self.home = Home(self.ha)
+        self.catalog: Catalog | None = None
+        self.ollama_url = (ollama_url or os.environ.get("OLLAMA_URL", "http://localhost:11434")).rstrip("/")
+        self.model = model or os.environ.get("HA_AGENT_MODEL", "qwen3.5-4b")
+        self.history_turns = history_turns
+        self.max_tool_calls = max_tool_calls
+        self._history: dict[str, list[dict]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
+        self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
+        self._http: aiohttp.ClientSession | None = None
+
+    # ---------- lifecycle ----------
+    async def start(self) -> None:
+        """Load HA's action list and devices. Call once before chat()."""
+        self.catalog = Catalog(await self.ha.services())
+        await self.home.refresh(force=True)
+
+    async def reload_catalog(self) -> int:
+        """Re-read HA's actions (after installing an integration). Returns how many there are."""
+        self.catalog = Catalog(await self.ha.services())
+        return len(self.catalog.entries)
+
+    async def close(self) -> None:
+        await self.ha.close()
+        if self._http and not self._http.closed:
+            await self._http.close()
+
+    def forget(self, conversation_id: str) -> None:
+        self._history.pop(conversation_id, None)
+
+    def thinking(self, conversation_id: str) -> bool:
+        """Is thinking switched on for this conversation?"""
+        return self._think.get(conversation_id, False)
+
+    def set_thinking(self, conversation_id: str, on: bool | None = None) -> bool:
+        """Switch thinking on/off for a conversation; on=None flips it. Returns the new value."""
+        new = (not self.thinking(conversation_id)) if on is None else bool(on)
+        self._think[conversation_id] = new
+        return new
+
+    def mode(self, conversation_id: str) -> str:
+        """The conversation's current mode (default "general")."""
+        return self._mode.get(conversation_id, DEFAULT_MODE)
+
+    def set_mode(self, conversation_id: str, name: str) -> str:
+        """Set the conversation's mode. Raises ValueError for unknown names."""
+        name = name.strip().lower()
+        if name not in MODES:
+            raise ValueError(f"unknown mode '{name}'. Modes: {', '.join(MODES)}")
+        self._mode[conversation_id] = name
+        return name
+
+    # ---------- the loop ----------
+    async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
+                   speaker: str | None = None, think: bool | None = None,
+                   mode: str | None = None) -> Reply:
+        """Answer one message. `confirm(summary)` is awaited before risky actions.
+
+        think: True/False forces thinking for this one message; None uses the conversation's toggle.
+        mode:  forces a mode for this one message; None uses the conversation's mode.
+        """
+        if self.catalog is None:
+            await self.start()
+        if think is None:
+            think = self.thinking(conversation_id)
+        mode = (mode or self.mode(conversation_id)).lower()
+        if mode not in MODES:
+            raise ValueError(f"unknown mode '{mode}'")
+        lock = self._locks.setdefault(conversation_id, asyncio.Lock())
+        async with lock:
+            return await self._chat(conversation_id, text, confirm, speaker, think, mode)
+
+    async def _chat(self, cid: str, text: str, confirm: ConfirmFn, speaker: str | None,
+                    think: bool, mode_name: str) -> Reply:
+        t0 = asyncio.get_running_loop().time()
+        user = f"{speaker}: {text}" if speaker else text
+        # The clock goes at the very end of the newest message, so the system prompt and history
+        # stay byte-identical between requests and Ollama can reuse its cached prompt.
+        now = datetime.now().strftime("%a %Y-%m-%d %H%M")
+        user_now = f"{user}\n[now: {now}]"
+        history = self._history.setdefault(cid, [])
+        reply = Reply(text="", thought=think)
+
+        if mode_name == "general":
+            await self.home.refresh()
+            picked = route(text, self.home.device_words())
+            if picked:
+                mode_name, reply.routed_by = picked, "keywords"
+
+        thoughts: list[str] = []
+        mode = MODES[mode_name]
+        messages = self._start(mode, history, user_now)
+        while True:
+            msg = await self._ollama(messages, think, mode)
+            if msg.get("thinking"):
+                thoughts.append(msg["thinking"].strip())
+                reply.thinking = "\n\n".join(thoughts)
+            calls = msg.get("tool_calls") or []
+
+            # General mode handing off: restart the turn in the specialist mode (once).
+            switch = next((c for c in calls if c.get("function", {}).get("name") == "switch_mode"), None)
+            if switch and mode.name == "general":
+                args = switch["function"].get("arguments") or {}
+                if isinstance(args, str):
+                    args = json.loads(args or "{}")
+                target = str(args.get("mode", "")).lower()
+                if target in MODES and target != "general":
+                    mode, reply.routed_by = MODES[target], "model"
+                    messages = self._start(mode, history, user_now)
+                    continue
+
+            if not calls or reply.tool_calls >= self.max_tool_calls:
+                reply.text = (msg.get("content") or "").strip() or "Done."
+                break
+            messages.append({"role": "assistant", "content": msg.get("content", ""), "tool_calls": calls})
+            for call in calls:
+                fn = call.get("function", {})
+                reply.tool_calls += 1
+                result = await self._run_tool(fn.get("name", ""), fn.get("arguments") or {}, confirm, reply)
+                messages.append({"role": "tool", "tool_name": fn.get("name", ""), "content": result})
+
+        reply.mode = mode.name
+        # Only the visible conversation is remembered (shared across modes, so "turn it back on"
+        # still makes sense after a switch). Long answers are clipped so code replies don't bloat
+        # every later home request.
+        remembered = reply.text if len(reply.text) <= 800 else reply.text[:800] + " …[clipped]"
+        history += [{"role": "user", "content": user}, {"role": "assistant", "content": remembered}]
+        del history[:-2 * self.history_turns]
+        reply.seconds = asyncio.get_running_loop().time() - t0
+        return reply
+
+    @staticmethod
+    def _start(mode: Mode, history: list[dict], user_now: str) -> list[dict]:
+        return [{"role": "system", "content": mode.system}, *history, {"role": "user", "content": user_now}]
+
+    def _session(self) -> aiohttp.ClientSession:
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300))
+        return self._http
+
+    async def _ollama(self, messages: list[dict], think: bool, mode: Mode) -> dict:
+        self._session()
+        # think, tools and temperature are per-request: changing them never reloads the model.
+        body = {"model": self.model, "messages": messages, "stream": False,
+                "think": think, "keep_alive": "30m", "options": {"temperature": mode.temperature}}
+        if mode.tools:
+            body["tools"] = mode.tools
+        async with self._http.post(f"{self.ollama_url}/api/chat", json=body) as r:
+            data = await r.json(content_type=None)
+            if r.status >= 400:
+                raise RuntimeError(f"Ollama error {r.status}: {data}")
+            return data["message"]
+
+    # ---------- tools ----------
+    async def _run_tool(self, name: str, args: dict, confirm: ConfirmFn, reply: Reply) -> str:
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return "error: arguments must be JSON"
+        try:
+            if name == "status":
+                return await self._status(str(args.get("target", "")))
+            if name == "find":
+                return self._find(str(args.get("what", "")))
+            if name == "use":
+                return await self._use(str(args.get("action", "")), args.get("target"),
+                                       args.get("options") or {}, confirm, reply)
+            if name == "web_search":
+                return await web.web_search(str(args.get("query", "")))
+            if name == "open_url":
+                return await web.open_url(str(args.get("url", "")), self._session())
+            if name == "calc":
+                return web.calc(str(args.get("expression", "")))
+            return f"error: no tool '{name}'."
+        except HAError as e:
+            return f"error: {e}"
+
+    async def _status(self, target: str) -> str:
+        await self.home.refresh()
+        ids, problem = self.home.resolve(target)
+        if problem:
+            return f"error: {problem}"
+        hit = self.home.area(target)
+        lines = [self.home.line(e) for e in ids[:25]]
+        head = f"{hit[0]} ({len(ids)} devices):\n" if hit else ""
+        return head + "\n".join(lines)
+
+    def _find(self, what: str) -> str:
+        hits = self.catalog.find(what)
+        if not hits:
+            return f"nothing matched '{what}'. Try other words, e.g. the device type ('light', 'fan')."
+        return "\n".join(e.line() for e in hits)
+
+    async def _use(self, action: str, target, options: dict, confirm: ConfirmFn, reply: Reply) -> str:
+        entry = self.catalog.get(action)
+        if not entry:
+            close = self.catalog.closest_names(action)
+            hint = f" Did you mean: {', '.join(close)}?" if close else " Call find first."
+            return f"error: no action '{action}'.{hint}"
+        if isinstance(options, str):
+            try:
+                options = json.loads(options)
+            except ValueError:
+                return "error: options must be an object like {\"percentage\": 50}"
+
+        unknown = [k for k in options if k not in entry.options]
+        if unknown:
+            valid = ", ".join(entry.options) or "none"
+            return f"error: {action} has no option {', '.join(unknown)}. Valid options: {valid}"
+        missing = [k for k, o in entry.options.items() if o.required and k not in options]
+        if missing:
+            return f"error: {action} needs: " + "; ".join(
+                f"{k} {entry.options[k].hint}".strip() for k in missing)
+
+        data = dict(options)
+        targets: list[str] = []
+        if target:
+            await self.home.refresh()
+            # fan.set_percentage should only hit fans; homeassistant.* may hit anything.
+            domains = None if entry.domain in ("homeassistant", "script", "scene") else {entry.domain}
+            targets, problem = self.home.resolve(str(target), domains)
+            if problem and domains:
+                targets, problem = self.home.resolve(str(target))
+            if problem:
+                return f"error: {problem}"
+            # Adjusting a whole area ("dim the bedroom") shouldn't switch on lights that are off.
+            if options and len(targets) > 1:
+                lit = [t for t in targets if self.home.state_of(t) not in ("off", "unavailable")]
+                if lit:
+                    targets = lit
+            data["entity_id"] = targets
+        elif entry.has_target:
+            return f"error: {action} needs a target (a device or area)."
+
+        names = [self.home.name_of(t) for t in targets]
+        if action in CONFIRM_ACTIONS or entry.domain in CONFIRM_DOMAINS:
+            summary = f"{action} on {', '.join(names) or 'Home Assistant'}" + (f" with {options}" if options else "")
+            if not await confirm(summary):
+                reply.actions.append(ActionRecord(action, names, options, False, "declined"))
+                return "The user declined this action. Do not retry it; say it was not done."
+
+        try:
+            resp = await self.ha.call(entry.domain, entry.service, data,
+                                      want_response=entry.response != "none")
+        except HAError as e:
+            reply.actions.append(ActionRecord(action, names, options, False, str(e)))
+            return f"error: {e}"
+
+        await self.home.refresh(force=True)
+        reply.actions.append(ActionRecord(action, names, options, True, "ok"))
+        if isinstance(resp, dict) and "service_response" in resp:
+            return "done. response: " + json.dumps(resp["service_response"])[:1500]
+        after = "\n".join(self.home.line(t) for t in targets[:10])
+        return "done." + (f" now:\n{after}" if after else "")
