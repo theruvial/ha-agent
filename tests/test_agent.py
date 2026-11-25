@@ -261,6 +261,34 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((reply.mode, reply.text), ("general", "Pasta."))
         self.assertIn("home", ollama.requests[1][0][-1]["content"])   # the error lists valid modes
 
+    async def test_made_up_device_action_is_redone_in_home_mode(self):
+        # Gyro-S, live: "it's too dark in here" got "I'll turn them back on" with no tools.
+        agent, fake, ollama = await make_agent(
+            say("Sorry about that! I'll turn the lights back on for you."),
+            calls(tool("use", action="homeassistant.turn_on", target="Bedroom Lights")), say("On."))
+        reply = await agent.chat("c", "it's too dark in here")
+        self.assertEqual((reply.mode, reply.routed_by, reply.text), ("home", "audit", "On."))
+        self.assertEqual(fake.calls[0][0], "homeassistant.turn_on")
+        self.assertEqual([r.mode for _, r in ollama.requests], ["general", "home", "home"])
+        self.assertFalse(any("back on for you" in m["content"] for m in ollama.requests[1][0]))
+
+    async def test_audit_runs_once_only(self):
+        claim = say("I've switched the fan off.")
+        agent, _, ollama = await make_agent(claim, claim)
+        reply = await agent.chat("c", "ugh")
+        self.assertEqual(len(ollama.requests), 2)      # general, then home once; no third try
+        self.assertEqual(reply.mode, "home")
+
+    async def test_offers_and_plain_answers_are_left_alone(self):
+        for text in ("Want me to turn the lights on?",
+                     "You can turn them off from the Home Assistant app.",
+                     "Paris is the capital of France."):
+            with self.subTest(text=text):
+                agent, _, ollama = await make_agent(say(text))
+                reply = await agent.chat("c", "hmm")
+                self.assertEqual((reply.mode, reply.text), ("general", text))
+                self.assertEqual(len(ollama.requests), 1)
+
     async def test_thinking_is_returned_separately(self):
         agent, _, _ = await make_agent({"role": "assistant", "content": "Blue light scatters.",
                                         "thinking": "Rayleigh scattering..."})

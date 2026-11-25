@@ -75,7 +75,8 @@ await agent.close()                    # close HTTP sessions
 - `actions: list[ActionRecord]`: everything it ran or tried. Each has `.action` (e.g. `"fan.set_percentage"`), `.targets` (friendly names), `.options` (dict), `.ok` (bool) and `.result` (`"ok"`, `"declined"` or the error).
 - `tool_calls: int` and `seconds: float`, for a footer or logs.
 - `mode: str`: which mode actually answered. `routed_by: str`: how general mode picked it:
-  `"keywords"`, `"model"`, or `""` if it answered itself or the mode was set explicitly.
+  `"keywords"`, `"model"`, `"audit"` (general claimed a device action it can't take, so the message
+  was answered again in home mode), or `""` if it answered itself or the mode was set explicitly.
 - `thought: bool`: whether thinking was on. `thinking: str`: the model's reasoning, if any (never part of `text`).
 
 `chat()` already serializes messages within one conversation, so the cog doesn't need its own lock.

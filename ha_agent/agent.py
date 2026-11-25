@@ -34,7 +34,7 @@ from . import web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import DEFAULT_MODE, MODES, Mode, route
+from .modes import DEFAULT_MODE, MODES, Mode, claims_device_action, route
 from .tools import SPECS
 
 # Actions that change physical security or HA itself: the agent asks before running them.
@@ -73,7 +73,7 @@ class Reply:
     thought: bool = False          # whether thinking was on for this reply
     thinking: str = ""             # the model's reasoning, if it thought (not part of `text`)
     mode: str = ""                 # mode that produced the answer: "general" | "home" | "code"
-    routed_by: str = ""            # how general mode picked it: "keywords" | "model" | "" (not routed)
+    routed_by: str = ""            # how general mode picked it: "keywords" | "model" | "audit" | ""
 
 
 async def _deny(_: str) -> bool:
@@ -306,7 +306,8 @@ class HAAgent:
 
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
         messages = start
-        for _ in range(3):   # a handoff, or one retry after a broken call; never a loop
+        audited = False
+        for _ in range(4):   # a handoff, one retry after a broken call, one audit; never a loop
             result = await self._invoke(self._agent(mode_name, think), messages, turn)
             last = result["messages"][-1]
             if isinstance(last, ToolMessage) and last.name == "switch_mode":
@@ -321,6 +322,11 @@ class HAAgent:
                 messages = result["messages"] + [HumanMessage(
                     f"[Your call to {names} had arguments that weren't a JSON object. "
                     "Fix the call, or answer without it.]")]
+            elif mode_name == "general" and not audited and claims_device_action(_text(last)):
+                # General has no device tools, so "I'll turn them on" is made up. Answer the same
+                # message in home mode, which can actually do it (or say why not).
+                log.info("general claimed a device action without tools; retrying in home mode")
+                audited, mode_name, reply.routed_by, messages = True, "home", "audit", start
             else:
                 break
 
