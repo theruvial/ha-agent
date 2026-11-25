@@ -27,6 +27,9 @@ MODES: dict[str, Mode] = {
             "If the message is about smart-home devices (lights, fans, TV, sensors, automations, scripts, routines, scenes), "
             "call switch_mode with mode 'home'. If it asks to write, explain or fix code, call "
             "switch_mode with mode 'code'. Otherwise answer it yourself.\n"
+            "You can't change devices in this mode. Hints count too: \"it's too dark in here\", "
+            "\"I'm freezing\", \"I'm off to bed\" mean switch_mode 'home'. Never say you did, or will do, "
+            "anything to a device.\n"
             "For news, prices, weather elsewhere, releases, or anything that may have changed since "
             "your training, call web_search; use open_url to read a result when the snippet isn't enough. "
             "Answer from what you found and name the site you used. Never invent links.\n"
@@ -116,3 +119,43 @@ def route(text: str, device_words: set[str]) -> str | None:
     if code >= home + 2:
         return "code"
     return None
+
+
+# ---------- action-claim check (general mode has no device tools) ----------
+def claims_device_action(text: str) -> bool:
+    """True when a reply says it changed, or is about to change, something in the home.
+
+    General mode can't touch devices, so such a reply is made up ("I'll turn them back on").
+    The agent then answers the same message in home mode instead. Must stay False for advice
+    ("you can turn them off in the app") and for plain answers that mention devices.
+    """
+    text = (text or "").replace("’", "'")
+    for sentence in _SENTENCE.split(text):
+        if sentence.rstrip().endswith("?") or _OFFER.search(sentence):
+            continue        # an offer leaves it to the user: "Want me to turn them on?"
+        if _CLAIM.search(sentence) or _DONE.search(sentence):
+            return True
+    return False
+
+
+# Patterned on LangChat's _intent_to_act / _USER_CONDITIONAL_RE, with device verbs instead
+# of tool verbs. The verb must follow the first-person subject almost directly, so
+# "I think smart bulbs turn off..." and "You can turn them off..." don't count.
+_SENTENCE = re.compile(r"(?<=[.!?\n])\s*")
+_CLAIM = re.compile(
+    r"(?i)\b(?:i(?:'ll| will|'ve| have|'m| am)?|let me)"
+    r"(?:\s+(?:just|also|now|already|quickly|go ahead and|gone ahead and|going to))*\s+"
+    r"(?:turn|switch|dim|brighten|set|lower|raise|lock|unlock|mute|unmute|open|close|start|stop)"
+    r"(?:s|ed|ing|ped|ping|med|ming)?\b")
+# Claims without "I": "Bed fan is now on!", "Turned on the bed fan.", "Done, the fan's on."
+# General mode can't read device states either, so these are made up too.
+# No "set": as the first word it's usually an instruction ("Set a reminder in...").
+_DEVICE_VERB_PAST = r"(?:turned|switched|dimmed|brightened|lowered|raised|locked|unlocked|muted|unmuted)"
+_DONE = re.compile(
+    r"(?i)(?:^\W*(?:(?:done|ok(?:ay)?|all set|there you go|sure)\b\W*)?" + _DEVICE_VERB_PAST + r"\b"
+    r"|\b(?:is|are|'s|'re)\s+(?:now\s+(?:on|off)\b|(?:on|off)\s+now\b)"
+    r"|\b(?:has|have)\s+been\s+" + _DEVICE_VERB_PAST + r"\b"
+    r"|^\W*(?:done|all set)\W*$)")
+_OFFER = re.compile(
+    r"(?i)\b(?:if you(?:'d| would)? (?:like|want|prefer)|want me to|(?:do|would) you (?:want|like) me to|"
+    r"shall i|should i|let me know|just say|say the word)\b")

@@ -4,7 +4,7 @@ import unittest
 from helpers import FakeHA, fake_ha
 
 from ha_agent.home import Home
-from ha_agent.modes import route
+from ha_agent.modes import claims_device_action, route
 
 # Read-only entities every real Home Assistant has, named the way HA names them.
 EVERYDAY_NAMED = [
@@ -44,6 +44,33 @@ class KeywordRouting(unittest.IsolatedAsyncioTestCase):
                   "dim the bedroom lights", "turn it back on", "how warm is it in the bedroom"]:
             with self.subTest(q=q):
                 self.assertEqual(route(q, self.words), "home")
+
+
+class ActionClaims(unittest.TestCase):
+    """General mode has no device tools: a reply saying it changed something is made up."""
+
+    def test_claims(self):
+        for text in ("Sorry about that! I'll turn the lights back on for you.",
+                     "I've switched the fan off.", "Done, I turned off the TV.",
+                     "Let me dim the bedroom lights.", "I'm turning the heater on now.",
+                     "I will set the thermostat to 21.",
+                     # no "I": what Qwen actually tends to write
+                     "Bed fan is now on!", "Turned on the bed fan.", "Done, the bed fan's on now.",
+                     "The bed fan has been switched on.", "Okay, switched off the TV.", "Done!"):
+            with self.subTest(text=text):
+                self.assertTrue(claims_device_action(text))
+
+    def test_not_claims(self):
+        for text in ("Want me to turn the lights on?", "Should I switch the fan off?",
+                     "You can turn them off from the Home Assistant app.",
+                     "If you'd like, I can turn the lights on.",
+                     "Smart bulbs turn off when the switch is flipped.",
+                     "Paris is the capital of France.", "I'll look that up.", "",
+                     "You turned it off yesterday.", "Fans are usually off in winter.",
+                     "Is the bed fan on now?", "Set a reminder in your phone's clock app.",
+                     "Done reading? Here's a summary."):
+            with self.subTest(text=text):
+                self.assertFalse(claims_device_action(text))
 
 
 if __name__ == "__main__":
