@@ -35,6 +35,33 @@ class SearchArgs(BaseModel):
 
 class UrlArgs(BaseModel):
     url: str
+    page: int = Field(1, description="Which part of a long page, 1 first")
+    find: str = Field("", description="Optional word or phrase: return only the passages around it")
+
+
+class DaysArgs(BaseModel):
+    start: str = Field(description="e.g. '2026-08-17' or 'today'")
+    end: str = Field("", description="Leave out for today")
+
+
+class DateAddArgs(BaseModel):
+    date: str = Field(description="e.g. '2026-08-17' or 'today'")
+    days: int = 0
+    weeks: int = 0
+    months: int = 0
+    years: int = 0
+
+
+class TimeInArgs(BaseModel):
+    time: str = Field("now", description="e.g. '15:00', '2026-08-17 15:00' or 'now'")
+    from_zone: str = Field("local", description="'local', a city, or a zone like 'America/New_York'")
+    to_zone: str = Field(description="A city or zone like 'Europe/London' or 'Tokyo'")
+
+
+class ConvertArgs(BaseModel):
+    value: float
+    from_unit: str = Field(description="e.g. 'miles', 'F', 'lb', 'cups', 'GB'")
+    to_unit: str
 
 
 class CalcArgs(BaseModel):
@@ -50,7 +77,14 @@ SPECS: dict[str, tuple[str, type[BaseModel]]] = {
                     "devices (lights, fans, TV, sensors, automations, scripts, routines). Use 'code' for "
                     "writing, explaining or fixing code.", SwitchArgs),
     "web_search": ("Search the web. Returns up to 5 results: title, link and a short snippet.", SearchArgs),
-    "open_url": ("Read a web page's text. Use it on a link from web_search when the snippet isn't enough.",
-                 UrlArgs),
+    "open_url": ("Read a web page's text, one part at a time. Use it on a link from web_search when the "
+                 "snippet isn't enough; use find to jump to the part you need.", UrlArgs),
+    "days_between": ("Exact time between two dates: days, weeks, and years/months/days. Use for ages, "
+                     "countdowns and 'how long since'.", DaysArgs),
+    "date_add": ("The date N days/weeks/months/years after (or before, with negatives) a date, with "
+                 "its weekday. With nothing to add, it just names the weekday.", DateAddArgs),
+    "time_in": ("Convert a time between time zones (handles daylight saving).", TimeInArgs),
+    "convert": ("Convert units: length, weight, volume, cooking measures, area, speed, temperature, "
+                "data size, time. Not currency.", ConvertArgs),
     "calc": ("Calculate a math expression exactly, e.g. '17.5 * 12 / 100' or 'sqrt(2) ^ 3'.", CalcArgs),
 }

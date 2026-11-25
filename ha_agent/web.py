@@ -19,6 +19,8 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
+from . import web_read
+
 try:  # use Windows' own certificate store; Python's bundled list is missing on this install
     import truststore
     _SSL = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -111,7 +113,9 @@ class _Text(HTMLParser):
         return "\n".join(l for l in lines if l)
 
 
-async def open_url(url: str, session: aiohttp.ClientSession) -> str:
+async def open_url(url: str, session: aiohttp.ClientSession, page: int = 1, find: str = "") -> str:
+    """A page's text, PAGE_CHARS at a time (page=2, 3... for more), or with find, the
+    passages around each match of a word or phrase anywhere on the page."""
     url = url.strip()
     if "://" not in url:
         url = "https://" + url
@@ -131,7 +135,14 @@ async def open_url(url: str, session: aiohttp.ClientSession) -> str:
                 if r.status >= 400:
                     return f"error: the site answered {r.status}"
                 kind = r.headers.get("Content-Type", "")
-                raw = await r.content.read(MAX_BYTES)
+                # read(n) returns whatever has arrived so far, often a small part of the page;
+                # keep reading until the end or the size cap.
+                raw = b""
+                async for chunk in r.content.iter_chunked(65536):
+                    raw += chunk
+                    if len(raw) >= MAX_BYTES:
+                        raw = raw[:MAX_BYTES]
+                        break
                 try:
                     body = raw.decode(r.charset or "utf-8", errors="replace")
                 except LookupError:   # the page named a charset Python doesn't know
@@ -139,16 +150,80 @@ async def open_url(url: str, session: aiohttp.ClientSession) -> str:
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             return f"error: couldn't load the page ({type(e).__name__})"
         if "html" in kind:
-            p = _Text()
-            p.feed(body)
-            title, text = " ".join(p.title.split()), p.text()
+            title, text = _html_text(body)
         elif kind.startswith("text/") or "json" in kind:
             title, text = "", body
         else:
             return f"error: not a web page ({kind or 'unknown type'})"
-        cut = " …[cut]" if len(text) > PAGE_CHARS else ""
-        return f"{title or url}\n{url}\n\n{text[:PAGE_CHARS]}{cut}"
+        head = f"{title or url}\n{url}\n\n"
+        if (find or "").strip():
+            return head + _find(text, find.strip())
+        return head + _page(text, page)
     return "error: too many redirects"
+
+
+def _pages(text: str) -> list[str]:
+    """Parts of about PAGE_CHARS, split at headings or blank lines (web_read.paginate)."""
+    return web_read.paginate(text, PAGE_CHARS) if text else [""]
+
+
+OUTLINE_ITEMS = 20   # headings listed on part 1 of a long page; more costs prompt time
+
+
+def _page(text: str, page) -> str:
+    pages = _pages(text)
+    n = len(pages)
+    try:
+        k = int(page or 1)
+    except (TypeError, ValueError):
+        k = 1
+    if not 1 <= k <= n:
+        return f"error: this page has {n} part(s); ask for page 1 to {n}"
+    if n == 1:
+        return pages[0]
+    out = f"Part {k} of {n} ({len(text):,} characters in all)"
+    if k == 1:
+        toc = web_read.outline(pages, max_items=OUTLINE_ITEMS)
+        if len(toc) > 1:
+            top = min(level for level, _, _ in toc)
+            out += ("\nOutline (jump with page=N, or use find='word'):\n"
+                    + "\n".join(f"{'  ' * (level - top)}- {h} (p{p})" for level, p, h in toc))
+    out += f"\n\n{pages[k - 1]}"
+    out += (f"\n\n[part {k} of {n}. For more call open_url with page={k + 1}, "
+            "or with find='word' to jump to a topic.]") if k < n else f"\n\n[part {n} of {n}, the end.]"
+    return out
+
+
+FIND_CONTEXT = 300   # characters kept on each side of a match
+FIND_HITS = 5
+
+
+def _find(text: str, term: str) -> str:
+    """Passages around each match (web_read.find), labelled with part and section.
+    Several words separated by ' | ' are alternatives."""
+    pages = _pages(text)
+    hits, total = web_read.find(pages, term, context=FIND_CONTEXT, max_hits=FIND_HITS)
+    if not hits:
+        return (f"No match for {term!r} on this page ({len(pages)} part(s)). Try a shorter word, "
+                "or alternatives separated by ' | '.")
+    extra = f" (showing {len(hits)})" if total > len(hits) else ""
+    out = [f"{total} match(es) for {term!r}{extra}:"]
+    for part, section, snippet in hits:
+        out.append(f"\n--- [part {part}" + (f" · {section}" if section else "") + f"] ---\n{snippet}")
+    return "\n".join(out)
+
+
+def _html_text(body: str) -> tuple[str, str]:
+    """(title, text) of an HTML page: the main content as Markdown when BeautifulSoup is
+    installed (web_read.extract drops menus, sidebars, footers, cookie banners and keeps
+    headings, lists, tables and code), else every visible line as plain text."""
+    try:
+        text, _iframes, _images, title = web_read.extract(body)
+        return title, text
+    except ImportError:
+        p = _Text()
+        p.feed(body)
+        return " ".join(p.title.split()), p.text()
 
 
 # ---------- calculator ----------

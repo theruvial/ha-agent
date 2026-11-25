@@ -279,6 +279,22 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ollama.requests), 2)      # general, then home once; no third try
         self.assertEqual(reply.mode, "home")
 
+    async def test_tool_call_written_as_text_gets_one_nudge(self):
+        # Coder IQ1_M, live: called the HA action itself as a tool, which came back as text.
+        text_call = say("<tool_call>\n<function=homeassistant.turn_off>\n</function>\n</tool_call>")
+        agent, fake, ollama = await make_agent(
+            text_call, calls(tool("use", action="homeassistant.turn_off", target="Bedroom Lights")), say("Off."))
+        reply = await agent.chat("c", "turn off the bedroom lights")
+        self.assertEqual((reply.mode, reply.text), ("home", "Off."))
+        self.assertEqual(fake.calls[0][0], "homeassistant.turn_off")
+        self.assertIn("status, find, use", ollama.requests[1][0][-1]["content"])
+
+    async def test_text_tool_call_nudge_runs_once_only(self):
+        text_call = say("<tool_call><function=lights_off></function></tool_call>")
+        agent, _, ollama = await make_agent(text_call, text_call)
+        await agent.chat("c", "turn off the bedroom lights")
+        self.assertEqual(len(ollama.requests), 2)
+
     async def test_offers_and_plain_answers_are_left_alone(self):
         for text in ("Want me to turn the lights on?",
                      "You can turn them off from the Home Assistant app.",

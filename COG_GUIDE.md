@@ -182,7 +182,7 @@ One model, three system prompts. Switching never reloads anything.
 
 | Mode | Does | Tools |
 |---|---|---|
-| `general` (**default**) | Everyday questions, web lookups, math. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url`, `calc` |
+| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert` |
 | `home` | Controls and reads Home Assistant | `status`, `find`, `use` |
 | `code` | Writes and explains code (answers only; it can't touch files) | none |
 
