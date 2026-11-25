@@ -1,4 +1,4 @@
-# Discord cog for ha-agent: what it needs to do
+# Discord cog for Golurk-Agent: what it needs to do
 
 This is a brief for whoever builds the Discord cog. The agent itself lives in
 `C:\codingShit\ha-agent` (package `ha_agent`) and is already working. The cog's only job

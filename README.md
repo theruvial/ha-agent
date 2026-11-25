@@ -1,4 +1,6 @@
-# ha-agent
+# Golurk-Agent
+
+The Python package is still `ha_agent` (and the pip name `ha-agent`), so existing imports and installs keep working.
 
 A small Home Assistant agent for a local Qwen model, served by Strata (OpenAI-compatible) or Ollama. Instead of 45 big MCP tools,
 the model sees three:
