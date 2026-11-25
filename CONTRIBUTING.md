@@ -1,23 +1,36 @@
 # Contributing
 
+Same workflow as Thea's Astrabot repo.
+
+## Ask first
+
+Agents keep working without asking for every step, but **ask Thea before every merge,
+push or pull request**, and before anything that could damage `master`. Committing on a
+branch needs no ask.
+
 ## Branches
 
-`master` only changes through a merged pull request. Never commit to it directly.
+Never commit to `master` directly. Every change gets its own branch off `master`, in its
+own worktree:
 
-Every change gets its own branch off `master`, named `<type>/<short-topic>`:
+```
+git worktree add -b feature/x .claude/worktrees/x master
+```
+
+Name it `<type>/<short-topic>`:
 
 | Type | For | Example |
 |---|---|---|
-| `feat/` | a new capability or tool | `feat/everyday-tools` |
+| `feature/` | a new capability or tool | `feature/everyday-tools` |
 | `fix/` | a bug or wrong behaviour | `fix/general-action-claims` |
-| `docs/` | documentation only | `docs/branch-conventions` |
+| `docs/` | documentation only | `docs/merge-workflow` |
 | `chore/` | config, defaults, dependencies, tooling | `chore/default-model-coder` |
 | `refactor/` | restructuring with no behaviour change | `refactor/merge-modes` |
 | `test/` | tests only | `test/web-paging` |
 
 Topic: lowercase, words joined by hyphens, 2 to 4 words, no issue numbers or dates.
-One topic per branch. If a change needs another unmerged branch, branch from that one
-and say so in the PR ("based on #N"); retarget it to `master` once that one merges.
+One topic per branch. If a change needs another unmerged branch, branch from that one and
+merge them in order. (Branches made before 2026-11-25 use `feat/`; they keep their names.)
 
 ## Commits
 
@@ -26,11 +39,26 @@ and say so in the PR ("based on #N"); retarget it to `master` once that one merg
 - Body (optional) says why, and anything a reviewer would otherwise have to work out.
 - Run the tests before every commit: `py -3.14 -m unittest discover -s tests`.
 
-## Pull requests
+## Merging
 
-- One branch, one PR, titled like a commit subject.
-- The description says what changed, why, and how it was tested.
-- Merge only when the tests pass. Delete the branch after it merges.
+Only after Thea says so, merge locally into `master` with a merge commit, then push:
+
+```
+git switch master
+git merge --no-ff feature/x -m "Merge feature/x: <one-line summary>"
+git push origin master
+```
+
+Then delete the branch (local and on GitHub) and its worktree:
+
+```
+git branch -d feature/x
+git push origin --delete feature/x
+git worktree remove .claude/worktrees/x
+```
+
+Merge only when the tests pass. GitHub pull requests are optional; pushing the merge
+closes any that are open for the branch.
 
 ## Never commit
 
