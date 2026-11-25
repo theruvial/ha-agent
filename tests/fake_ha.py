@@ -110,6 +110,8 @@ CASES = [
 
 
 async def main():
+    # Model replies can hold emoji; printing them to a cp1252 console or redirected file crashed.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     # A scratch data folder, so timers and notes from this run never land in the real one.
     data = tempfile.mkdtemp(prefix="golurk-fake-ha-")
     fired = []

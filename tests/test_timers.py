@@ -54,6 +54,17 @@ class ClaimCheck(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(claims_timer_action(text))
 
+    def test_refusals_are_not_claims(self):
+        # "Timers aren't set up here" got the model sent back to call a timer tool that refuses.
+        from ha_agent.modes import claims_timer_action
+        for text in ["Timers aren't set up here.", "I can't set a timer here.", "Nothing was cancelled.",
+                     "No timer is running.", "I wasn't able to set the timer, sorry."]:
+            with self.subTest(text=text):
+                self.assertFalse(claims_timer_action(text))
+        for text in ["Timer set. It won't ring until 5.", "No problem, timer set for 5 min."]:
+            with self.subTest(text=text):
+                self.assertTrue(claims_timer_action(text))
+
     def test_capability_lists_trip_the_reply_check(self):
         # Why the gate below exists: describing timers reads like a claim.
         from ha_agent.modes import claims_timer_action
