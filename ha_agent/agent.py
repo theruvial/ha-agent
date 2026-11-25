@@ -15,6 +15,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Awaitable, Callable
 
 import aiohttp
@@ -30,7 +31,7 @@ from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 
-from . import everyday, web
+from . import everyday, memory, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
@@ -86,6 +87,7 @@ class Turn:
     confirm: ConfirmFn
     reply: Reply
     switch_to: str | None = None   # set by switch_mode
+    speaker: str | None = None     # who sent the message (saved with notes)
 
 
 async def _ready(value: str) -> str:
@@ -146,7 +148,9 @@ class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
                  history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500,
-                 llm_url: str | None = None):
+                 llm_url: str | None = None, embed_url: str | None = None,
+                 embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
+                 docs_dir: str | os.PathLike | None = None):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
@@ -167,6 +171,17 @@ class HAAgent:
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
         self._http: aiohttp.ClientSession | None = None
+        # Long-term notes and the documents folder: nomic-embed-text in Ollama, on the CPU.
+        self.embedder = memory.Embedder(
+            embed_url or os.environ.get("HA_AGENT_EMBED_URL", memory.DEFAULT_EMBED_URL),
+            embed_model or os.environ.get("HA_AGENT_EMBED_MODEL", memory.DEFAULT_EMBED_MODEL),
+            self._session)
+        self.data_dir = Path(data_dir or os.environ.get("HA_AGENT_DATA_DIR")
+                             or Path.home() / ".golurk-agent")
+        self.notes = memory.Notes(self.data_dir / "notes.json", self.embedder)
+        docs = docs_dir or os.environ.get("HA_AGENT_DOCS_DIR")
+        self.docs = (memory.Docs(Path(docs).expanduser(), self.data_dir / "docs_index.json",
+                                 self.embedder) if docs else None)
         self._tools = self._build_tools()
         self._agents: dict[tuple[str, bool], object] = {}   # (mode, think) -> compiled agent
 
@@ -185,6 +200,12 @@ class HAAgent:
         await self.ha.close()
         if self._http and not self._http.closed:
             await self._http.close()
+
+    async def index_documents(self) -> str:
+        """Re-index the documents folder now (search_docs also does it, at most once a minute)."""
+        if self.docs is None:
+            return "no documents folder is set (docs_dir or HA_AGENT_DOCS_DIR)"
+        return await self.docs.refresh(force=True)
 
     def forget(self, conversation_id: str) -> None:
         self._history.pop(conversation_id, None)
@@ -293,7 +314,7 @@ class HAAgent:
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
         history = self._history_for(cid)
         reply = Reply(text="", thought=think)
-        turn = Turn(confirm=confirm, reply=reply)
+        turn = Turn(confirm=confirm, reply=reply, speaker=speaker)
 
         if mode_name == "general":
             try:
@@ -328,7 +349,7 @@ class HAAgent:
                 # like homeassistant.turn_off instead of use). The server can't parse it, so it
                 # arrives as the "answer". Point at the real tools once.
                 nudged = True
-                names = ", ".join(MODES[mode_name].tools) or "none"
+                names = ", ".join(self._mode_tools(MODES[mode_name])) or "none"
                 messages = result["messages"] + [HumanMessage(
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
@@ -387,7 +408,7 @@ class HAAgent:
             mode = MODES[mode_name]
             self._agents[key] = create_agent(
                 self._make_model(mode, think),
-                tools=[self._tools[n] for n in mode.tools],
+                tools=[self._tools[n] for n in self._mode_tools(mode)],
                 system_prompt=mode.system,
                 context_schema=Turn,
                 middleware=[
@@ -399,6 +420,10 @@ class HAAgent:
                 ],
             )
         return self._agents[key]
+
+    def _mode_tools(self, mode: Mode) -> list[str]:
+        """The mode's tools, minus search_docs when no documents folder is set."""
+        return [n for n in mode.tools if n != "search_docs" or self.docs is not None]
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -446,13 +471,29 @@ class HAAgent:
         async def calc(expression: str, runtime: ToolRuntime) -> str:
             return await self._counted(runtime, _ready(web.calc(expression)))
 
+        async def save_note(text: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, self.notes.save(text, runtime.context.speaker))
+
+        async def search_notes(query: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, self.notes.search(query))
+
+        async def delete_note(note_id: int, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, self.notes.delete(note_id))
+
+        async def search_docs(query: str, runtime: ToolRuntime) -> str:
+            if self.docs is None:
+                return "error: no documents folder is set up"
+            return await self._counted(runtime, self.docs.search(query))
+
         async def switch_mode(mode: str, runtime: ToolRuntime) -> str:
             runtime.context.switch_to = mode
             return f"switching to {mode}"
 
         fns = {"status": status, "find": find, "use": use, "web_search": web_search,
                "open_url": open_url, "calc": calc, "switch_mode": switch_mode,
-               "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert}
+               "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert,
+               "save_note": save_note, "search_notes": search_notes, "delete_note": delete_note,
+               "search_docs": search_docs}
         return {name: StructuredTool.from_function(
                     coroutine=fns[name], name=name, description=desc, args_schema=schema,
                     # switch_mode ends general's run; _chat restarts the message in the new mode.
@@ -464,7 +505,7 @@ class HAAgent:
         runtime.context.reply.tool_calls += 1
         try:
             return await work
-        except HAError as e:
+        except (HAError, memory.EmbedError) as e:
             return f"error: {e}"
 
     @staticmethod

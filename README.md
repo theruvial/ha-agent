@@ -24,6 +24,17 @@ $env:HA_TOKEN = "<long-lived token from your HA profile → Security>"
 .venv\Scripts\python -m ha_agent
 ```
 
+## Notes and document search
+General mode remembers things across conversations (`save_note`, `search_notes`, `delete_note`)
+and can search a folder of your own files (`search_docs`). Both match by meaning, using
+`nomic-embed-text` in Ollama on the CPU, so the graphics card stays free for Strata:
+```powershell
+ollama pull nomic-embed-text
+$env:HA_AGENT_DOCS_DIR = "C:\Users\you\Documents\Manuals"   # optional
+```
+Notes and the document index are JSON files in `~/.golurk-agent` (`HA_AGENT_DATA_DIR`). Changed
+files are re-indexed at most once a minute, when a search runs.
+
 ## Test without touching the house
 Unit tests (fake HA, fake Ollama, no network):
 ```powershell
