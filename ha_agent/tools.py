@@ -11,6 +11,26 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+def model_schema(args: type[BaseModel]) -> dict:
+    """The JSON schema the model reads for a tool's arguments, trimmed: no titles, an optional
+    field shows as its plain type (no anyOf-with-null, no "default": null), and an open object
+    drops "additionalProperties": true. Validation still uses the full pydantic model. Every
+    loaded tool's schema goes with every request, so this comes off every model call."""
+    schema = args.model_json_schema()
+    schema.pop("title", None)
+    for prop in schema.get("properties", {}).values():
+        prop.pop("title", None)
+        types = prop.get("anyOf")
+        if types and len(types) == 2 and {"type": "null"} in types:
+            prop.pop("anyOf")
+            prop.update(next(t for t in types if t != {"type": "null"}))
+        if "default" in prop and prop["default"] is None:
+            del prop["default"]
+        if prop.get("additionalProperties") is True:
+            del prop["additionalProperties"]
+    return schema
+
+
 class StatusArgs(BaseModel):
     target: str = Field(description="Device name or area, e.g. 'Bed Fan' or 'Bedroom'")
 
@@ -26,7 +46,12 @@ class UseArgs(BaseModel):
 
 
 class SwitchArgs(BaseModel):
-    mode: Literal["home", "code"]
+    mode: Literal["code"]
+
+
+class LoadToolsArgs(BaseModel):
+    groups: str = Field(description="Group names from the list in your instructions, comma-separated, "
+                                    "e.g. 'timers' or 'web, math'")
 
 
 class SearchArgs(BaseModel):
@@ -105,9 +130,10 @@ SPECS: dict[str, tuple[str, type[BaseModel]]] = {
     "status": ("Get the current state of a device or every device in an area.", StatusArgs),
     "find": ("Search everything Home Assistant can do. Returns up to 5 actions, one per line.", FindArgs),
     "use": ("Run a Home Assistant action on a device or area.", UseArgs),
-    "switch_mode": ("Hand this message to a specialist mode. Use 'home' for anything about smart-home "
-                    "devices (lights, fans, TV, sensors, automations, scripts, routines). Use 'code' for "
-                    "writing, explaining or fixing code.", SwitchArgs),
+    "switch_mode": ("Hand this message to the code mode, for writing, explaining or fixing code.",
+                    SwitchArgs),
+    "load_tools": ("Load tool groups listed in your instructions; their tools work from your next step.",
+                   LoadToolsArgs),
     "web_search": ("Search the web. Returns up to 5 results: title, link and a short snippet.", SearchArgs),
     "open_url": ("Read a web page's text, one part at a time. Use it on a link from web_search when the "
                  "snippet isn't enough; use find to jump to the part you need.", UrlArgs),

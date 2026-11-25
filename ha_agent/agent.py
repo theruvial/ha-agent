@@ -1,4 +1,7 @@
-"""The agent: modes (general / home / code) on LangChain's create_agent, with a local Qwen.
+"""The agent: modes (general / code) on LangChain's create_agent, with a local Qwen.
+
+General mode sends only its core tools plus load_tools with each request; the other tools are a
+catalog in the system prompt until a conversation loads them (see modes.py and _ToolLoading).
 
 The model server is Strata (OpenAI-compatible, the default) or Ollama: a URL ending in /v1 is
 spoken to as OpenAI, anything else as Ollama.
@@ -23,10 +26,11 @@ import httpx
 import ollama
 import openai
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware import (AgentMiddleware, ModelCallLimitMiddleware,
+                                         ToolCallLimitMiddleware)
 from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
@@ -35,8 +39,9 @@ from . import everyday, memory, timers, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import DEFAULT_MODE, MODES, Mode, claims_device_action, claims_timer_action, route
-from .tools import SPECS
+from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, claims_device_action,
+                    claims_timer_action, group_of, route, system_prompt)
+from .tools import SPECS, model_schema
 
 # Actions that change physical security or HA itself: the agent asks before running them.
 CONFIRM_ACTIONS = {
@@ -73,8 +78,8 @@ class Reply:
     seconds: float = 0.0
     thought: bool = False          # whether thinking was on for this reply
     thinking: str = ""             # the model's reasoning, if it thought (not part of `text`)
-    mode: str = ""                 # mode that produced the answer: "general" | "home" | "code"
-    routed_by: str = ""            # how general mode picked it: "keywords" | "model" | "audit" | ""
+    mode: str = ""                 # mode that produced the answer: "general" | "code"
+    routed_by: str = ""            # how general handed it to code: "keywords" | "model" | ""
 
 
 async def _deny(_: str) -> bool:
@@ -90,6 +95,7 @@ class Turn:
     speaker: str | None = None     # who sent the message (saved with notes)
     conversation_id: str = ""      # where a timer's alert goes
     timer_calls: int = 0           # timer tools run this message (see claims_timer_action)
+    device_calls: int = 0          # status/find/use run this message (see claims_device_action)
 
 
 async def _ready(value: str) -> str:
@@ -146,6 +152,40 @@ class _ReasoningChatOpenAI(ChatOpenAI):
         return result
 
 
+class _Tool(StructuredTool):
+    """A StructuredTool that shows the model the trimmed schema (tools.model_schema) and still
+    validates calls against the full pydantic model."""
+
+    @property
+    def tool_call_schema(self) -> dict:
+        return model_schema(self.args_schema)
+
+
+class _ToolLoading(AgentMiddleware):
+    """Each model call gets only the tools of the conversation's loaded groups (core included) and
+    the system prompt for that set. Every tool stays registered, so a call to one that isn't
+    loaded still runs: its group is loaded first."""
+
+    def __init__(self, agent: HAAgent, mode: Mode):
+        super().__init__()
+        self.agent, self.mode = agent, mode
+
+    async def awrap_model_call(self, request, handler):
+        cid = request.runtime.context.conversation_id
+        visible = set(self.agent._visible(self.mode, cid))
+        return await handler(request.override(
+            tools=[t for t in request.tools if getattr(t, "name", None) in visible],
+            system_message=SystemMessage(self.agent._system(self.mode, cid))))
+
+    async def awrap_tool_call(self, request, handler):
+        name = request.tool_call["name"]
+        group, cid = group_of(name), request.runtime.context.conversation_id
+        if group and group not in self.agent.loaded_groups(cid):
+            log.info("%s called before its group was loaded; loading %s", name, group)
+            self.agent._loaded.setdefault(cid, set()).add(group)
+        return await handler(request)
+
+
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
@@ -173,6 +213,7 @@ class HAAgent:
         self._locks: dict[str, asyncio.Lock] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
+        self._loaded: dict[str, set[str]] = {}   # per-conversation tool groups loaded beyond the core
         self._http: aiohttp.ClientSession | None = None
         # Long-term notes and the documents folder: nomic-embed-text in Ollama, on the CPU.
         self.embedder = memory.Embedder(
@@ -217,6 +258,7 @@ class HAAgent:
 
     def forget(self, conversation_id: str) -> None:
         self._history.pop(conversation_id, None)
+        self._loaded.pop(conversation_id, None)
 
     # ---------- history ----------
     def has_history(self, conversation_id: str) -> bool:
@@ -266,6 +308,7 @@ class HAAgent:
         while len(self._history) > max(self.max_conversations, 1):
             old = next(iter(self._history))
             del self._history[old]
+            self._loaded.pop(old, None)
             lock = self._locks.get(old)
             if lock is not None and not lock.locked():
                 del self._locks[old]
@@ -287,7 +330,7 @@ class HAAgent:
 
     def set_mode(self, conversation_id: str, name: str) -> str:
         """Set the conversation's mode. Raises ValueError for unknown names."""
-        name = name.strip().lower()
+        name = MODES.resolve(name)   # "home" is general now
         if name not in MODES:
             raise ValueError(f"unknown mode '{name}'. Modes: {', '.join(MODES)}")
         self._mode[conversation_id] = name
@@ -306,7 +349,7 @@ class HAAgent:
             await self.start()
         if think is None:
             think = self.thinking(conversation_id)
-        mode = (mode or self.mode(conversation_id)).lower()
+        mode = MODES.resolve(mode or self.mode(conversation_id))
         if mode not in MODES:
             raise ValueError(f"unknown mode '{mode}'")
         lock = self._locks.setdefault(conversation_id, asyncio.Lock())
@@ -329,14 +372,14 @@ class HAAgent:
                 await self.home.refresh()
             except HAError as e:   # routing can use the last known device names; don't fail "what's 2+2"
                 log.warning("device refresh for routing failed: %s", e)
-            picked = route(text, self.home.device_words())
-            if picked:
-                mode_name, reply.routed_by = picked, "keywords"
+            # Only code is a handoff now; the house is general's own.
+            if route(text, self.home.device_words()) == "code":
+                mode_name, reply.routed_by = "code", "keywords"
 
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
         messages = start
-        audited = nudged = timer_checked = False
-        for _ in range(6):   # a handoff, a broken-call retry, a text-call nudge, a timer check, an audit; never a loop
+        device_checked = nudged = timer_checked = False
+        for _ in range(6):   # a handoff, a broken-call retry, a text-call nudge, a timer and a device check; never a loop
             result = await self._invoke(self._agent(mode_name, think), messages, turn)
             last = result["messages"][-1]
             if isinstance(last, ToolMessage) and last.name == "switch_mode":
@@ -357,7 +400,7 @@ class HAAgent:
                 # like homeassistant.turn_off instead of use). The server can't parse it, so it
                 # arrives as the "answer". Point at the real tools once.
                 nudged = True
-                names = ", ".join(self._mode_tools(MODES[mode_name])) or "none"
+                names = ", ".join(self._visible(MODES[mode_name], cid)) or "none"
                 messages = result["messages"] + [HumanMessage(
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
@@ -369,11 +412,14 @@ class HAAgent:
                     "[You said a timer was set, cancelled or running, but no timer tool ran, so "
                     "nothing changed. Call set_timer, list_timers or cancel_timer now, or tell the "
                     "user it wasn't done.]")]
-            elif mode_name == "general" and not audited and claims_device_action(_text(last)):
-                # General has no device tools, so "I'll turn them on" is made up. Answer the same
-                # message in home mode, which can actually do it (or say why not).
-                log.info("general claimed a device action without tools; retrying in home mode")
-                audited, mode_name, reply.routed_by, messages = True, "home", "audit", start
+            elif (mode_name == "general" and not device_checked and not turn.device_calls
+                  and claims_device_action(_text(last))):
+                # "I've turned them on" with no device tool run: nothing changed. Send it back once.
+                log.info("claimed a device action without a device tool; sending it back")
+                device_checked = True
+                messages = result["messages"] + [HumanMessage(
+                    "[You said a device changed, but no device tool ran, so nothing changed. Call "
+                    "use now (status first if you need to check), or tell the user it wasn't done.]")]
             else:
                 break
 
@@ -433,13 +479,46 @@ class HAAgent:
                     ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
                     # Backstop for a model that keeps asking for refused tools.
                     ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
-                ],
+                ] + ([_ToolLoading(self, mode)] if mode.groups else []),
             )
         return self._agents[key]
 
     def _mode_tools(self, mode: Mode) -> list[str]:
-        """The mode's tools, minus search_docs when no documents folder is set."""
+        """Every tool the mode can run, minus search_docs when no documents folder is set."""
         return [n for n in mode.tools if n != "search_docs" or self.docs is not None]
+
+    # ---------- tool loading ----------
+    def loaded_groups(self, conversation_id: str) -> set[str]:
+        """Tool groups whose tools go with this conversation's requests: the core ones plus any it
+        loaded. Loading only adds, so the prompt changes once per load (see modes.py)."""
+        return set(CORE_GROUPS) | self._loaded.get(conversation_id, set())
+
+    def _visible(self, mode: Mode, cid: str) -> list[str]:
+        """The tools the model is offered in this conversation."""
+        tools = self._mode_tools(mode)
+        if not mode.groups:
+            return tools
+        loaded = self.loaded_groups(cid)
+        more = any(g not in loaded for g in mode.groups)
+        return [t for t in tools
+                if ((group_of(t) in loaded) if group_of(t) else (t != "load_tools" or more))]
+
+    def _system(self, mode: Mode, cid: str) -> str:
+        skip = set() if self.docs is not None else {"search_docs"}
+        return system_prompt(mode, self.loaded_groups(cid), SPECS, skip)
+
+    def _load(self, cid: str, groups: str) -> str:
+        names = [g.strip().lower() for g in str(groups).replace(";", ",").split(",") if g.strip()]
+        unknown = [g for g in names if g not in GROUPS]
+        if unknown or not names:
+            return f"error: no group named {', '.join(unknown) or '(none)'}. Groups: {', '.join(GROUPS)}"
+        new = [g for g in names if g not in self.loaded_groups(cid)]
+        if not new:
+            return f"{', '.join(names)} already loaded: call its tools"
+        self._loaded.setdefault(cid, set()).update(new)
+        usable = set(self._mode_tools(MODES[DEFAULT_MODE]))
+        return ("loaded " + "; ".join(f"{g} ({', '.join(t for t in GROUPS[g].tools if t in usable)})"
+                                      for g in new) + ". Call them now.")
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -453,14 +532,17 @@ class HAAgent:
         Each tool gets the message's Turn (confirm function + Reply) through ToolRuntime.
         """
         async def status(target: str, runtime: ToolRuntime) -> str:
+            runtime.context.device_calls += 1
             return await self._counted(runtime, self._status(target))
 
         async def find(what: str, runtime: ToolRuntime) -> str:
+            runtime.context.device_calls += 1
             return await self._counted(runtime, _ready(self._find(what)))
 
         async def use(action: str, runtime: ToolRuntime, target: str | None = None,
                       options: dict | None = None) -> str:
             turn = runtime.context
+            turn.device_calls += 1
             return await self._counted(runtime, self._use(action, target, options or {},
                                                           turn.confirm, turn.reply))
 
@@ -517,6 +599,9 @@ class HAAgent:
             return await self._counted(runtime, _ready(
                 self.timers.cancel(runtime.context.conversation_id, which)))
 
+        async def load_tools(groups: str, runtime: ToolRuntime) -> str:
+            return self._load(runtime.context.conversation_id, groups)
+
         async def switch_mode(mode: str, runtime: ToolRuntime) -> str:
             runtime.context.switch_to = mode
             return f"switching to {mode}"
@@ -526,8 +611,8 @@ class HAAgent:
                "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert,
                "save_note": save_note, "search_notes": search_notes, "delete_note": delete_note,
                "search_docs": search_docs, "set_timer": set_timer, "list_timers": list_timers,
-               "cancel_timer": cancel_timer}
-        return {name: StructuredTool.from_function(
+               "cancel_timer": cancel_timer, "load_tools": load_tools}
+        return {name: _Tool.from_function(
                     coroutine=fns[name], name=name, description=desc, args_schema=schema,
                     # switch_mode ends general's run; _chat restarts the message in the new mode.
                     return_direct=(name == "switch_mode"))

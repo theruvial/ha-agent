@@ -243,41 +243,53 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         self.assertIn("valid dictionary", results[1])        # use: options isn't an object
         self.assertEqual(fake.calls, [])
 
-    async def test_general_hands_off_to_home_and_home_answers(self):
+    async def test_general_runs_the_house_itself(self):
+        # Home mode folded into general: no handoff, the device tools are core.
         agent, fake, ollama = await make_agent(
-            calls(tool("switch_mode", mode="home")),
             calls(tool("use", action="homeassistant.turn_off", target="Strip Light")), say("Off."))
-        reply = await agent.chat("c", "make it dark in here")   # no keywords: the model decides
-        self.assertEqual((reply.mode, reply.routed_by, reply.text), ("home", "model", "Off."))
+        reply = await agent.chat("c", "make it dark in here")
+        self.assertEqual((reply.mode, reply.routed_by, reply.text), ("general", "", "Off."))
         self.assertEqual(fake.calls[0][0], "homeassistant.turn_off")
-        self.assertEqual(reply.tool_calls, 1)                   # the handoff isn't counted
-        self.assertEqual([r.mode for _, r in ollama.requests], ["general", "home", "home"])
-        home_sees = ollama.requests[1][0]
-        self.assertFalse(any(m["role"] == "tool" for m in home_sees))   # a clean restart
+        self.assertEqual([r.mode for _, r in ollama.requests], ["general", "general"])
+        self.assertTrue({"status", "find", "use"} <= set(ollama.requests[0][1].tools))
+
+    async def test_home_is_still_accepted_as_a_mode_name(self):
+        agent, _, ollama = await make_agent(say("ok"))
+        self.assertEqual(agent.set_mode("c", "home"), "general")
+        reply = await agent.chat("c", "hi", mode="home")
+        self.assertEqual(reply.mode, "general")
+        from ha_agent import MODES
+        self.assertEqual(MODES["home"].name, "general")
+        self.assertEqual(list(MODES), ["general", "code"])
 
     async def test_handoff_to_an_unknown_mode_stays_in_general(self):
         agent, _, ollama = await make_agent(calls(tool("switch_mode", mode="cooking")), say("Pasta."))
         reply = await agent.chat("c", "dinner idea?")
         self.assertEqual((reply.mode, reply.text), ("general", "Pasta."))
-        self.assertIn("home", ollama.requests[1][0][-1]["content"])   # the error lists valid modes
+        self.assertIn("code", ollama.requests[1][0][-1]["content"])   # the error lists valid modes
 
-    async def test_made_up_device_action_is_redone_in_home_mode(self):
+    async def test_made_up_device_action_is_sent_back_once(self):
         # Gyro-S, live: "it's too dark in here" got "I'll turn them back on" with no tools.
         agent, fake, ollama = await make_agent(
             say("Sorry about that! I'll turn the lights back on for you."),
             calls(tool("use", action="homeassistant.turn_on", target="Bedroom Lights")), say("On."))
         reply = await agent.chat("c", "it's too dark in here")
-        self.assertEqual((reply.mode, reply.routed_by, reply.text), ("home", "audit", "On."))
+        self.assertEqual((reply.mode, reply.text), ("general", "On."))
         self.assertEqual(fake.calls[0][0], "homeassistant.turn_on")
-        self.assertEqual([r.mode for _, r in ollama.requests], ["general", "home", "home"])
-        self.assertFalse(any("back on for you" in m["content"] for m in ollama.requests[1][0]))
+        self.assertIn("no device tool ran", ollama.requests[1][0][-1]["content"])
 
-    async def test_audit_runs_once_only(self):
+    async def test_device_check_runs_once_only(self):
         claim = say("I've switched the fan off.")
         agent, _, ollama = await make_agent(claim, claim)
         reply = await agent.chat("c", "ugh")
-        self.assertEqual(len(ollama.requests), 2)      # general, then home once; no third try
-        self.assertEqual(reply.mode, "home")
+        self.assertEqual(len(ollama.requests), 2)      # the answer, then one send-back; no third try
+        self.assertEqual(reply.text, "I've switched the fan off.")
+
+    async def test_a_status_report_after_a_device_tool_is_not_checked(self):
+        agent, _, ollama = await make_agent(
+            calls(tool("status", target="Strip Light")), say("The strip light is now on."))
+        await agent.chat("c", "is the strip light on?")
+        self.assertEqual(len(ollama.requests), 2)
 
     async def test_tool_call_written_as_text_gets_one_nudge(self):
         # Coder IQ1_M, live: called the HA action itself as a tool, which came back as text.
@@ -285,7 +297,7 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         agent, fake, ollama = await make_agent(
             text_call, calls(tool("use", action="homeassistant.turn_off", target="Bedroom Lights")), say("Off."))
         reply = await agent.chat("c", "turn off the bedroom lights")
-        self.assertEqual((reply.mode, reply.text), ("home", "Off."))
+        self.assertEqual((reply.mode, reply.text), ("general", "Off."))
         self.assertEqual(fake.calls[0][0], "homeassistant.turn_off")
         self.assertIn("status, find, use", ollama.requests[1][0][-1]["content"])
 

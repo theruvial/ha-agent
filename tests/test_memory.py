@@ -207,14 +207,18 @@ class Wiring(TempDir):
         return agent, model
 
     async def test_search_docs_offered_only_with_a_folder(self):
-        agent, model = await self.agent(say("hi"))
-        await agent.chat("c", "hello there", mode="general")
-        self.assertNotIn("search_docs", model.requests[0][1].tools)
-        self.assertIn("search_notes", model.requests[0][1].tools)
-
-        agent, model = await self.agent(say("hi"), docs=True)
-        await agent.chat("c", "hello there", mode="general")
-        self.assertIn("search_docs", model.requests[0][1].tools)
+        # Memory isn't a core group: its tools are a catalog line until loaded.
+        for docs in (False, True):
+            with self.subTest(docs=docs):
+                agent, model = await self.agent(calls(tool("load_tools", groups="memory")), say("hi"),
+                                                docs=docs)
+                await agent.chat("c", "hello there", mode="general")
+                catalog = model.requests[0][0][0]["content"]
+                self.assertIn("search_notes(query)", catalog)
+                self.assertEqual("search_docs" in catalog, docs)
+                self.assertNotIn("search_notes", model.requests[0][1].tools)
+                self.assertIn("search_notes", model.requests[1][1].tools)
+                self.assertEqual("search_docs" in model.requests[1][1].tools, docs)
 
     async def test_save_note_records_who_said_it(self):
         agent, model = await self.agent(calls(tool("save_note", text="Bins go out Thursday")),

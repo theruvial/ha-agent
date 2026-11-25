@@ -162,7 +162,10 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
                 data_dir=d, on_timer=on_timer)
             reply = await agent.chat("discord:42", "set a timer for tea", speaker="Thea", mode="general")
             self.assertEqual(reply.text, "Timer set.")
-            self.assertIn("set_timer", model.requests[0][1].tools)
+            # Timers aren't core: set_timer is only a catalog line, called directly, which loads its group.
+            self.assertNotIn("set_timer", model.requests[0][1].tools)
+            self.assertIn("set_timer", model.requests[1][1].tools)
+            self.assertIn("timers", agent.loaded_groups("discord:42"))
             self.assertIn("timer 1 (tea) set", model.requests[1][0][-1]["content"])
             await asyncio.sleep(1.3)
             await agent.close()

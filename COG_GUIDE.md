@@ -57,11 +57,13 @@ reply: Reply = await agent.chat(
     confirm=async_fn,                  # async (summary: str) -> bool, awaited before risky actions
     speaker="Thea",                    # optional display name, shown to the model
     think=None,                        # True/False = force thinking for this message; None = use the toggle
-    mode=None,                         # "general"/"home"/"code" for this message only; None = conversation's mode
+    mode=None,                         # "general"/"code" for this message only ("home" = general); None = conversation's mode
 )
 agent.mode(conversation_id)            # current mode, default "general"
 agent.set_mode(conversation_id, "code")  # raises ValueError for unknown names
-# MODES (from ha_agent import MODES): dict name -> Mode with .title, e.g. MODES["home"].title == "Home"
+# MODES (from ha_agent import MODES): dict name -> Mode with .title, e.g. MODES["code"].title == "Code"
+#   Old name "home" still works: MODES["home"] is general, set_mode(cid, "home") returns "general"
+agent.loaded_groups(conversation_id)   # tool groups loaded for it, e.g. {"home", "timers"}
 agent.forget(conversation_id)          # wipe that conversation's memory
 agent.has_history(conversation_id)     # True if the agent remembers anything for it (False after a restart)
 agent.remember(conversation_id, [      # add earlier turns, oldest first, e.g. rebuilt from a Discord thread
@@ -79,8 +81,8 @@ await agent.close()                    # close HTTP sessions
 - `actions: list[ActionRecord]`: everything it ran or tried. Each has `.action` (e.g. `"fan.set_percentage"`), `.targets` (friendly names), `.options` (dict), `.ok` (bool) and `.result` (`"ok"`, `"declined"` or the error).
 - `tool_calls: int` and `seconds: float`, for a footer or logs.
 - `mode: str`: which mode actually answered. `routed_by: str`: how general mode picked it:
-  `"keywords"`, `"model"`, `"audit"` (general claimed a device action it can't take, so the message
-  was answered again in home mode), or `""` if it answered itself or the mode was set explicitly.
+  `"keywords"` or `"model"` when general handed it to code, or `""` if general answered itself or the
+  mode was set explicitly. (`"audit"` and `"home"` no longer occur.)
 - `thought: bool`: whether thinking was on. `thinking: str`: the model's reasoning, if any (never part of `text`).
 
 `chat()` already serializes messages within one conversation, so the cog doesn't need its own lock.
@@ -188,19 +190,28 @@ Thinking makes Qwen reason before answering: smarter on hard requests, but about
 - The toggle lives in the agent's memory, so it resets to off when the bot restarts.
 
 ### 9. Modes (required)
-One model, three system prompts. Switching never reloads anything.
+One model, two system prompts. Switching never reloads anything.
 
 | Mode | Does | Tools |
 |---|---|---|
-| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units, long-term notes, your documents, timers. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert`, `save_note`, `search_notes`, `delete_note`, `search_docs` (only with `HA_AGENT_DOCS_DIR`), `set_timer`, `list_timers`, `cancel_timer` (need `on_timer`) |
-| `home` | Controls and reads Home Assistant | `status`, `find`, `use` |
+| `general` (**default**) | The smart home, everyday questions, web lookups, math, dates, time zones, units, long-term notes, your documents, timers. Hands coding to `code` automatically, per message | Always sent: `status`, `find`, `use`, `switch_mode`, `load_tools`. Loaded per conversation (see below): `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert`, `save_note`, `search_notes`, `delete_note`, `search_docs` (only with `HA_AGENT_DOCS_DIR`), `set_timer`, `list_timers`, `cancel_timer` (need `on_timer`) |
 | `code` | Writes and explains code (answers only; it can't touch files) | none |
+
+`home` used to be a mode of its own; it is now part of general and the name is an alias, so a saved
+or typed `home` keeps working. Drop it from your `/mode` choices (build them from `MODES`, which no
+longer lists it).
+
+Tool loading: to keep each request short (and the model server's cached prompt reusable), general
+sends only the smart-home tools, `switch_mode` and `load_tools`. The other groups (`web`, `math`,
+`memory`, `timers`) are one line each in the system prompt; the model calls `load_tools` to get one,
+or calls a listed tool directly, which runs it and loads its group. A loaded group stays for the
+conversation until `forget()`. The cog doesn't need to do anything for this.
 
 - `/mode` with no argument: show the current mode (`MODES[agent.mode(cid)].title`).
 - `/mode <name>`: `agent.set_mode(cid, name)`. Catch `ValueError` and list the valid names.
   As a slash command, use a choice parameter built from `MODES`.
 - Per-message override (optional): e.g. `/code <message>` → `agent.chat(..., mode="code")`.
-- Show which mode answered, e.g. footer `🏠 home (auto)`, `💻 code`, `💬 general`, using
+- Show which mode answered, e.g. footer `💻 code (auto)`, `💻 code`, `💬 general`, using
   `reply.mode` and `reply.routed_by`. That makes wrong guesses easy to notice.
 - Code replies can be long and contain fenced blocks. When splitting at 2000 characters, don't cut
   inside a code block: close it with ``` at the split and reopen it in the next message.
