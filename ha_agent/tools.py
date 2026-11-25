@@ -81,6 +81,21 @@ class NoteIdArgs(BaseModel):
     note_id: int = Field(description="The note number from search_notes")
 
 
+class TimerArgs(BaseModel):
+    duration: str = Field(description="How long, as the user said it: '10 min', '1h30m', 'half an hour', "
+                                      "or an end time like 'at 1730'")
+    label: str = Field("", description="What it's for, e.g. 'pasta'")
+
+
+class ListTimersArgs(BaseModel):
+    # A tool with no arguments at all doesn't get its runtime injected by LangChain.
+    label: str = Field("", description="Only timers whose label contains this; leave out for all")
+
+
+class CancelTimerArgs(BaseModel):
+    which: str = Field(description="Timer number or label from list_timers, or 'all'")
+
+
 class DocsArgs(BaseModel):
     query: str = Field(description="A question or topic, e.g. 'dishwasher error E24'")
 
@@ -110,4 +125,7 @@ SPECS: dict[str, tuple[str, type[BaseModel]]] = {
     "delete_note": ("Delete a saved note by its number (from search_notes).", NoteIdArgs),
     "search_docs": ("Search the user's own documents folder by meaning. Returns passages with "
                     "their file names.", DocsArgs),
+    "set_timer": ("Start a timer. When it ends, the user gets a message in this chat.", TimerArgs),
+    "list_timers": ("List running timers with the time left.", ListTimersArgs),
+    "cancel_timer": ("Cancel a running timer.", CancelTimerArgs),
 }

@@ -31,11 +31,11 @@ from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 
-from . import everyday, memory, web
+from . import everyday, memory, timers, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import DEFAULT_MODE, MODES, Mode, claims_device_action, route
+from .modes import DEFAULT_MODE, MODES, Mode, claims_device_action, claims_timer_action, route
 from .tools import SPECS
 
 # Actions that change physical security or HA itself: the agent asks before running them.
@@ -88,6 +88,8 @@ class Turn:
     reply: Reply
     switch_to: str | None = None   # set by switch_mode
     speaker: str | None = None     # who sent the message (saved with notes)
+    conversation_id: str = ""      # where a timer's alert goes
+    timer_calls: int = 0           # timer tools run this message (see claims_timer_action)
 
 
 async def _ready(value: str) -> str:
@@ -150,7 +152,8 @@ class HAAgent:
                  history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500,
                  llm_url: str | None = None, embed_url: str | None = None,
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
-                 docs_dir: str | os.PathLike | None = None):
+                 docs_dir: str | os.PathLike | None = None,
+                 on_timer: timers.TimerCallback | None = None):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
@@ -182,6 +185,9 @@ class HAAgent:
         docs = docs_dir or os.environ.get("HA_AGENT_DOCS_DIR")
         self.docs = (memory.Docs(Path(docs).expanduser(), self.data_dir / "docs_index.json",
                                  self.embedder) if docs else None)
+        # on_timer(conversation_id, text) is how a finished timer reaches the chat; the host sets it.
+        self.on_timer = on_timer
+        self.timers = timers.Timers(self.data_dir / "timers.json", lambda: self.on_timer)
         self._tools = self._build_tools()
         self._agents: dict[tuple[str, bool], object] = {}   # (mode, think) -> compiled agent
 
@@ -190,6 +196,7 @@ class HAAgent:
         """Load HA's action list and devices. Call once before chat()."""
         self.catalog = Catalog(await self.ha.services())
         await self.home.refresh(force=True)
+        self.timers.start()   # re-arm timers saved before a restart
 
     async def reload_catalog(self) -> int:
         """Re-read HA's actions (after installing an integration). Returns how many there are."""
@@ -197,6 +204,7 @@ class HAAgent:
         return len(self.catalog.entries)
 
     async def close(self) -> None:
+        self.timers.stop()
         await self.ha.close()
         if self._http and not self._http.closed:
             await self._http.close()
@@ -314,7 +322,7 @@ class HAAgent:
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
         history = self._history_for(cid)
         reply = Reply(text="", thought=think)
-        turn = Turn(confirm=confirm, reply=reply, speaker=speaker)
+        turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=cid)
 
         if mode_name == "general":
             try:
@@ -327,8 +335,8 @@ class HAAgent:
 
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
         messages = start
-        audited = nudged = False
-        for _ in range(5):   # a handoff, a retry after a broken call, a text-call nudge, an audit; never a loop
+        audited = nudged = timer_checked = False
+        for _ in range(6):   # a handoff, a broken-call retry, a text-call nudge, a timer check, an audit; never a loop
             result = await self._invoke(self._agent(mode_name, think), messages, turn)
             last = result["messages"][-1]
             if isinstance(last, ToolMessage) and last.name == "switch_mode":
@@ -353,6 +361,14 @@ class HAAgent:
                 messages = result["messages"] + [HumanMessage(
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
+            elif (mode_name == "general" and not timer_checked and not turn.timer_calls
+                  and claims_timer_action(_text(last))):
+                # "Pasta timer cancelled" with no timer tool run: nothing changed. Send it back once.
+                timer_checked = True
+                messages = result["messages"] + [HumanMessage(
+                    "[You said a timer was set, cancelled or running, but no timer tool ran, so "
+                    "nothing changed. Call set_timer, list_timers or cancel_timer now, or tell the "
+                    "user it wasn't done.]")]
             elif mode_name == "general" and not audited and claims_device_action(_text(last)):
                 # General has no device tools, so "I'll turn them on" is made up. Answer the same
                 # message in home mode, which can actually do it (or say why not).
@@ -485,6 +501,22 @@ class HAAgent:
                 return "error: no documents folder is set up"
             return await self._counted(runtime, self.docs.search(query))
 
+        async def set_timer(duration: str, runtime: ToolRuntime, label: str = "") -> str:
+            turn = runtime.context
+            turn.timer_calls += 1
+            return await self._counted(runtime, _ready(
+                self.timers.add(turn.conversation_id, duration, label, turn.speaker)))
+
+        async def list_timers(runtime: ToolRuntime, label: str = "") -> str:
+            runtime.context.timer_calls += 1
+            return await self._counted(runtime, _ready(
+                self.timers.list(runtime.context.conversation_id, label)))
+
+        async def cancel_timer(which: str, runtime: ToolRuntime) -> str:
+            runtime.context.timer_calls += 1
+            return await self._counted(runtime, _ready(
+                self.timers.cancel(runtime.context.conversation_id, which)))
+
         async def switch_mode(mode: str, runtime: ToolRuntime) -> str:
             runtime.context.switch_to = mode
             return f"switching to {mode}"
@@ -493,7 +525,8 @@ class HAAgent:
                "open_url": open_url, "calc": calc, "switch_mode": switch_mode,
                "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert,
                "save_note": save_note, "search_notes": search_notes, "delete_note": delete_note,
-               "search_docs": search_docs}
+               "search_docs": search_docs, "set_timer": set_timer, "list_timers": list_timers,
+               "cancel_timer": cancel_timer}
         return {name: StructuredTool.from_function(
                     coroutine=fns[name], name=name, description=desc, args_schema=schema,
                     # switch_mode ends general's run; _chat restarts the message in the new mode.
