@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,7 +36,7 @@ from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 
-from . import everyday, memory, timers, web
+from . import everyday, fast, learn, memory, timers, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
@@ -68,6 +69,7 @@ class ActionRecord:
     options: dict
     ok: bool
     result: str
+    entity_ids: list[str] = field(default_factory=list)   # the targets as entity ids (targets holds names)
 
 
 @dataclass
@@ -79,7 +81,9 @@ class Reply:
     thought: bool = False          # whether thinking was on for this reply
     thinking: str = ""             # the model's reasoning, if it thought (not part of `text`)
     mode: str = ""                 # mode that produced the answer: "general" | "code"
-    routed_by: str = ""            # how general handed it to code: "keywords" | "model" | ""
+    # How the answer was reached: "keywords" | "model" (general handed it to code), "fast" (a fast
+    # path rule, no model) | "learned" (a phrasing learned from the model, no model) | "".
+    routed_by: str = ""
 
 
 async def _deny(_: str) -> bool:
@@ -123,6 +127,18 @@ def _repeat_safe(service: str) -> bool:
 
 def _expected_state(service: str) -> str | None:
     return {"turn_on": "on", "turn_off": "off"}.get(service)
+
+
+def _flag(value: bool | None, env: str) -> bool:
+    if value is not None:
+        return bool(value)
+    return os.environ.get(env, "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _names(names: list[str]) -> str:
+    if len(names) > 4:
+        names = names[:3] + [f"{len(names) - 3} more"]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
 DEFAULT_LLM_URL = "http://127.0.0.1:8080/v1"     # Strata
@@ -193,7 +209,8 @@ class HAAgent:
                  llm_url: str | None = None, embed_url: str | None = None,
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
                  docs_dir: str | os.PathLike | None = None,
-                 on_timer: timers.TimerCallback | None = None):
+                 on_timer: timers.TimerCallback | None = None,
+                 fast_path: bool | None = None, learn_phrases: bool | None = None):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
@@ -229,6 +246,14 @@ class HAAgent:
         # on_timer(conversation_id, text) is how a finished timer reaches the chat; the host sets it.
         self.on_timer = on_timer
         self.timers = timers.Timers(self.data_dir / "timers.json", lambda: self.on_timer)
+        # Fast path: plain commands answered without the model (fast.py), plus phrasings learned
+        # from the model (learn.py). Both on unless turned off here or with HA_AGENT_FAST_PATH=0 /
+        # HA_AGENT_LEARN=0.
+        self.fast_path = _flag(fast_path, "HA_AGENT_FAST_PATH")
+        self.learn_phrases = _flag(learn_phrases, "HA_AGENT_LEARN")
+        self._learned = learn.Learned(self.data_dir / "learned.json")
+        self._last_target: dict[str, list[str]] = {}   # entity ids each conversation last acted on
+        self._last_pattern: dict[str, tuple[str, float]] = {}   # learned pattern behind the last reply
         self._tools = self._build_tools()
         self._agents: dict[tuple[str, bool], object] = {}   # (mode, think) -> compiled agent
 
@@ -259,6 +284,18 @@ class HAAgent:
     def forget(self, conversation_id: str) -> None:
         self._history.pop(conversation_id, None)
         self._loaded.pop(conversation_id, None)
+        self._last_target.pop(conversation_id, None)
+        self._last_pattern.pop(conversation_id, None)
+
+    # ---------- learned phrasings ----------
+    def learned(self) -> list[dict]:
+        """Phrasings learned from the model: {pattern, action, count, promoted, seen}, promoted
+        first. Promoted ones skip the model; the rest are still being counted."""
+        return self._learned.list()
+
+    def unlearn(self, pattern: str) -> bool:
+        """Forget one learned phrasing (as learned() shows it). False if there was none."""
+        return self._learned.remove(pattern)
 
     # ---------- history ----------
     def has_history(self, conversation_id: str) -> bool:
@@ -376,6 +413,16 @@ class HAAgent:
             if route(text, self.home.device_words()) == "code":
                 mode_name, reply.routed_by = "code", "keywords"
 
+        # "no, I meant..." right after a learned phrasing ran (or was counted): forget that phrasing.
+        prev = self._last_pattern.pop(cid, None)
+        if prev and time.time() - prev[1] < 300 and learn.CORRECTION.match(fast.normalize(text)):
+            self._learned.reject(prev[0])
+
+        if mode_name == "general" and self.fast_path and self.catalog is not None:
+            done = await self._fast(cid, text, user, turn, t0)
+            if done is not None:
+                return done
+
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
         messages = start
         device_checked = nudged = timer_checked = False
@@ -429,12 +476,115 @@ class HAAgent:
             if isinstance(m, AIMessage) and m.additional_kwargs.get("reasoning_content"))
         reply.text = _text(result["messages"][-1]) or "Done."
         reply.mode = mode_name
+        # One plain, safe action: count the phrasing toward learning it (learn.py).
+        if (self.learn_phrases and mode_name == "general" and not reply.routed_by
+                and len(reply.actions) == 1 and reply.actions[0].ok and not turn.timer_calls):
+            self._observe(cid, text, reply.actions[0])
+        acted = [a for a in reply.actions if a.ok and a.entity_ids]
+        if acted:
+            self._last_target[cid] = acted[-1].entity_ids
         # Only the visible conversation is remembered (shared across modes, so "turn it back on"
         # still makes sense after a switch).
         history += [{"role": "user", "content": user}, {"role": "assistant", "content": self._clip(reply.text)}]
         self._trim(history)
         reply.seconds = asyncio.get_running_loop().time() - t0
         return reply
+
+    # ---------- fast path ----------
+    async def _fast(self, cid: str, text: str, user: str, turn: Turn, t0: float) -> Reply | None:
+        """Answer without the model when fast.match() has a plan and it runs cleanly. None sends
+        the message to the model, with nothing changed."""
+        plan = fast.match(text, self.home, self.catalog, self._last_target.get(cid),
+                          self._learned if self.learn_phrases else None)
+        if plan is None:
+            return None
+        reply = Reply(text="")
+        try:
+            out = await self._run_plan(plan, cid, turn, reply)
+        except HAError as e:
+            log.warning("fast path %s failed, asking the model: %s", plan.kind, e)
+            return None
+        if out is None:
+            log.info("fast path passed on a %s plan; asking the model", plan.kind)
+            return None
+        reply.text, reply.mode, reply.routed_by, reply.tool_calls = out, "general", plan.source, 1
+        history = self._history_for(cid)
+        history += [{"role": "user", "content": user}, {"role": "assistant", "content": reply.text}]
+        self._trim(history)
+        if plan.targets and plan.kind in ("use", "status"):
+            self._last_target[cid] = plan.targets
+        if plan.pattern:
+            self._last_pattern[cid] = (plan.pattern, time.time())
+        reply.seconds = asyncio.get_running_loop().time() - t0
+        return reply
+
+    async def _run_plan(self, plan: fast.Plan, cid: str, turn: Turn, reply: Reply) -> str | None:
+        """Carry out a fast-path plan; the answer text, or None when the model should take over."""
+        if plan.kind == "use":
+            result = await self._use(plan.action, None, plan.options, turn.confirm, reply,
+                                     entity_ids=plan.targets or None)
+            if result.startswith(("error", "The user declined")) or not reply.actions or not reply.actions[-1].ok:
+                return None
+            return self._done_text(plan, reply.actions[-1], result)
+        if plan.kind == "status":
+            return fast.answer_status(self.home, plan)
+        if plan.kind == "measure":
+            line = self.home.line(plan.targets[0])
+            return f"{self.home.name_of(plan.targets[0])} is {line.split(']: ', 1)[-1]}."
+        if plan.kind == "timer_set":
+            r = self.timers.add(cid, plan.duration, plan.label, turn.speaker)
+            return None if r.startswith("error") else f"{r[0].upper()}{r[1:]}. I'll ping you here when it's done."
+        if plan.kind == "timer_list":
+            r = self.timers.list(cid, plan.label)
+            return "No timers are running." if r == "no timers running" else r[0].upper() + r[1:]
+        if plan.kind == "timer_cancel":
+            which = plan.which
+            if not which:   # "cancel the timer": fine when there's only one
+                mine = [t for t in self.timers.items.values() if t["cid"] == cid]
+                if len(mine) != 1:
+                    return None
+                which = str(mine[0]["id"])
+            r = self.timers.cancel(cid, which)
+            return None if r.startswith("error") else f"{r[0].upper()}{r[1:]}."
+        if plan.kind == "calc":
+            r = web.calc(plan.expr)
+            return None if r.startswith("error") else f"{plan.spoken} = **{r.rsplit(' = ', 1)[-1]}**"
+        return None
+
+    def _done_text(self, plan: fast.Plan, record: ActionRecord, result: str) -> str:
+        svc, o = plan.action.split(".", 1)[1], plan.options
+        names = record.targets
+        if not names:   # a script run by name: script.goodnight
+            entry = self.catalog.get(plan.action)
+            names = [entry.title if entry and entry.title else svc.replace("_", " ")]
+        who, be = _names(names), ("are" if len(names) > 1 else "is")
+        if plan.action.startswith(("script.", "scene.")):
+            text = f"Done, ran {who}."
+        elif svc == "turn_off":
+            text = f"Done, {who} {be} off."
+        elif svc == "turn_on" and "brightness_pct" in o:
+            text = f"Done, {who} set to {o['brightness_pct']}% brightness."
+        elif svc == "turn_on":
+            text = f"Done, {who} {be} on."
+        elif svc == "toggle":
+            text = f"Done, toggled {who}."
+        elif svc == "set_percentage":
+            text = f"Done, {who} set to {o['percentage']}%."
+        elif svc == "volume_set":
+            text = f"Done, {who} volume set to {round(float(o['volume_level']) * 100)}%."
+        else:
+            text = f"Done: {plan.action} on {who}."
+        if "hasn't reported" in result:
+            text += " It hasn't reported the new state yet, so give it a moment."
+        return text
+
+    def _observe(self, cid: str, text: str, action: ActionRecord) -> None:
+        entry = self.catalog.get(action.action) if self.catalog else None
+        if entry is None or self._risky(action.action, entry.domain, action.entity_ids):
+            return
+        pattern = self._learned.observe(text, action.action, action.entity_ids, action.options, self.home)
+        if pattern:
+            self._last_pattern[cid] = (pattern, time.time())
 
     async def _invoke(self, agent, messages: list, turn: Turn) -> dict:
         """Run a LangChain agent, turning model-server failures into LLMError."""
@@ -654,7 +804,17 @@ class HAAgent:
             return f"nothing matched '{what}'. Try other words, e.g. the device type ('light', 'fan')."
         return "\n".join(e.line() for e in hits)
 
-    async def _use(self, action: str, target, options: dict, confirm: ConfirmFn, reply: Reply) -> str:
+    @staticmethod
+    def _risky(action: str, domain: str, targets: list[str]) -> bool:
+        """Does this action ask for confirmation first?"""
+        return (action in CONFIRM_ACTIONS or domain in CONFIRM_DOMAINS
+                or (action in GENERIC_OPENERS
+                    and any(t.split(".", 1)[0] in SECURITY_DOMAINS for t in targets)))
+
+    async def _use(self, action: str, target, options: dict, confirm: ConfirmFn, reply: Reply,
+                   entity_ids: list[str] | None = None) -> str:
+        """Run an HA action. target is a device/area phrase to look up; entity_ids (the fast path)
+        are already-resolved targets and win over it."""
         entry = self.catalog.get(action)
         if not entry:
             close = self.catalog.closest_names(action)
@@ -676,7 +836,10 @@ class HAAgent:
 
         data = dict(options)
         targets: list[str] = []
-        if target:
+        if entity_ids:
+            targets = list(entity_ids)
+            data["entity_id"] = targets
+        elif target:
             await self.home.refresh()
             # fan.set_percentage should only hit fans; homeassistant.* may hit anything.
             domains = None if entry.domain in ("homeassistant", "script", "scene") else {entry.domain}
@@ -700,10 +863,7 @@ class HAAgent:
                 and a.options == options for a in reply.actions):
             return ("already done earlier in this message; Home Assistant accepted it. "
                     "Do not run it again. Devices can take a few seconds to report the new state.")
-        risky = (action in CONFIRM_ACTIONS or entry.domain in CONFIRM_DOMAINS
-                 or (action in GENERIC_OPENERS
-                     and any(t.split(".", 1)[0] in SECURITY_DOMAINS for t in targets)))
-        if risky:
+        if self._risky(action, entry.domain, targets):
             summary = f"{action} on {', '.join(names) or 'Home Assistant'}" + (f" with {options}" if options else "")
             try:
                 allowed = await confirm(summary) is True
@@ -711,7 +871,7 @@ class HAAgent:
                 log.exception("confirm() raised; treating it as declined")
                 allowed = False
             if not allowed:
-                reply.actions.append(ActionRecord(action, names, options, False, "declined"))
+                reply.actions.append(ActionRecord(action, names, options, False, "declined", list(targets)))
                 return "The user declined this action. Do not retry it; say it was not done."
 
         before = self.home.snapshot(targets)
@@ -719,10 +879,10 @@ class HAAgent:
             resp = await self.ha.call(entry.domain, entry.service, data,
                                       want_response=entry.response != "none")
         except HAError as e:
-            reply.actions.append(ActionRecord(action, names, options, False, str(e)))
+            reply.actions.append(ActionRecord(action, names, options, False, str(e), list(targets)))
             return f"error: {e}"
 
-        reply.actions.append(ActionRecord(action, names, options, True, "ok"))
+        reply.actions.append(ActionRecord(action, names, options, True, "ok", list(targets)))
         if isinstance(resp, dict) and "service_response" in resp:
             return "done. response: " + json.dumps(resp["service_response"])[:1500]
         try:

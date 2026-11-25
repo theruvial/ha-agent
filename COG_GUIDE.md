@@ -36,7 +36,9 @@ Discord user ◀──reply + buttons── cog ◀─────────�
    | `HA_AGENT_LLM_KEY` | no | API key for the model server; Strata on `--access local` needs none |
    | `HA_AGENT_EMBED_URL` | no | `http://127.0.0.1:11434`: Ollama, which serves `nomic-embed-text` (on the CPU) for notes and document search |
    | `HA_AGENT_EMBED_MODEL` | no | `nomic-embed-text` |
-   | `HA_AGENT_DATA_DIR` | no | `~/.golurk-agent`: where `notes.json` and `docs_index.json` live |
+   | `HA_AGENT_DATA_DIR` | no | `~/.golurk-agent`: where `notes.json`, `docs_index.json`, `timers.json` and `learned.json` live |
+   | `HA_AGENT_FAST_PATH` | no | `1`. `0` sends every message to the model (no rule-based answers) |
+   | `HA_AGENT_LEARN` | no | `1`. `0` stops learning phrasings from the model's choices |
    | `HA_AGENT_DOCS_DIR` | no | A folder of your files (txt, md, html, code; PDF if `pypdf` is installed) for `search_docs`. Unset = no document search. |
 
    You can also pass them as constructor arguments: `HAAgent(ha_url=..., ha_token=..., llm_url=..., model=...)`
@@ -81,6 +83,7 @@ Discord user ◀──reply + buttons── cog ◀─────────�
 from ha_agent import HAAgent, HAError, Reply, ActionRecord
 
 agent = HAAgent(on_timer=send_timer)   # reads env vars; on_timer: see "Timers" below
+                                       # fast_path=/learn_phrases= (bool) override HA_AGENT_FAST_PATH/_LEARN
 await agent.start()                    # loads HA's action list + devices; raises HAError if HA is unreachable
 reply: Reply = await agent.chat(
     conversation_id: str,              # memory key; same id = it remembers the last 6 exchanges
@@ -104,6 +107,8 @@ agent.remember(conversation_id, [      # add earlier turns, oldest first, e.g. r
 agent.set_thinking(conversation_id, on=None)  # toggle thinking (on=True/False to set); returns new value
 agent.thinking(conversation_id)        # current toggle value (default False = fast)
 await agent.reload_catalog()           # re-read HA's actions (after adding an integration); returns count
+agent.learned()                        # learned phrasings: [{pattern, action, count, promoted, seen}], promoted first
+agent.unlearn("kill {device}")         # forget one; True if it existed
 await agent.close()                    # close HTTP sessions
 ```
 
@@ -111,9 +116,11 @@ await agent.close()                    # close HTTP sessions
 - `text: str`: what to send back.
 - `actions: list[ActionRecord]`: everything it ran or tried. Each has `.action` (e.g. `"fan.set_percentage"`), `.targets` (friendly names), `.options` (dict), `.ok` (bool) and `.result` (`"ok"`, `"declined"` or the error).
 - `tool_calls: int` and `seconds: float`, for a footer or logs.
-- `mode: str`: which mode actually answered. `routed_by: str`: how general mode picked it:
-  `"keywords"` or `"model"` when general handed it to code, or `""` if general answered itself or the
-  mode was set explicitly. (`"audit"` and `"home"` no longer occur.)
+- `mode: str`: which mode actually answered. `routed_by: str`: how it was answered:
+  `"fast"` (a rule answered without the model), `"learned"` (a phrasing learned from the model answered
+  without it), `"keywords"` or `"model"` when general handed it to code, or `""` if the model in general
+  answered or the mode was set explicitly. (`"audit"` and `"home"` no longer occur.) Fast and learned
+  replies have `mode == "general"`, `tool_calls == 1`, no thinking, and take well under a second.
 - `thought: bool`: whether thinking was on. `thinking: str`: the model's reasoning, if any (never part of `text`).
 
 `chat()` already serializes messages within one conversation, so the cog doesn't need its own lock.
@@ -243,7 +250,8 @@ conversation until `forget()`. The cog doesn't need to do anything for this.
   As a slash command, use a choice parameter built from `MODES`.
 - Per-message override (optional): e.g. `/code <message>` → `agent.chat(..., mode="code")`.
 - Show which mode answered, e.g. footer `💻 code (auto)`, `💻 code`, `💬 general`, using
-  `reply.mode` and `reply.routed_by`. That makes wrong guesses easy to notice.
+  `reply.mode` and `reply.routed_by`. That makes wrong guesses easy to notice. For `routed_by`
+  `"fast"` or `"learned"`, a `⚡` (e.g. `⚡ fast`, `⚡ learned`) shows the model was skipped.
 - Code replies can be long and contain fenced blocks. When splitting at 2000 characters, don't cut
   inside a code block: close it with ``` at the split and reopen it in the next message.
 - Mode and the thinking toggle both reset to defaults when the bot restarts.
@@ -257,6 +265,9 @@ conversation until `forget()`. The cog doesn't need to do anything for this.
 ### 10. Slash commands (nice to have)
 - `/ha reset`: `agent.forget(conversation_id)`.
 - `/ha reload`: `await agent.reload_catalog()`, then reply with the count.
+- `/ha learned`: list `agent.learned()` (pattern → action, ✅ when promoted).
+- `/ha unlearn <pattern>`: `agent.unlearn(pattern)`; say whether it existed. Autocomplete from
+  `agent.learned()`.
 - `/ha ask <text>`: same as a normal message, for servers where message content is off.
 All of these are restricted to the same allowlist.
 

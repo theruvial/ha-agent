@@ -41,6 +41,22 @@ files are re-indexed at most once a minute, when a search runs.
 The host passes `HAAgent(on_timer=...)`, an `async (conversation_id, text)` function that delivers the
 alert (the terminal prints it). Timers are saved in `HA_AGENT_DATA_DIR` and survive a restart.
 
+## Fast path and learned phrasings
+Plain messages don't need the model. "Turn off the bed fan", "bed fan off", "set the purifier to 40%",
+"turn it back on", "is the bedroom light on?", "what's the temperature in the bedroom?", timers and
+simple sums are matched by rules (`ha_agent/fast.py`) and answered in well under a second. Anything
+unclear goes to the model: two clauses ("…and…", "unless"), locks, covers, alarms and other risky
+devices, unknown devices, and anything that fails.
+
+When the model handles a plain command with one safe action, the agent remembers the phrasing
+(`ha_agent/learn.py`). "kill the bed fan" → `homeassistant.turn_off` becomes the pattern
+`kill {device}`. After the model has made the same choice twice, the pattern runs without it, for any
+device ("kill the strip light"). Numbers taken from the message become `{n}`. A reply such as "no",
+"wrong" or "I meant…" straight after a learned action drops that pattern. Patterns are kept in
+`learned.json` in `HA_AGENT_DATA_DIR`, which you can read, edit or delete.
+`HA_AGENT_FAST_PATH=0` turns the rules off, and `HA_AGENT_LEARN=0` turns learning off. Both can also be
+passed to the constructor as `fast_path` and `learn_phrases`.
+
 ## Test without touching the house
 Unit tests (fake HA, fake Ollama, no network):
 ```powershell

@@ -83,6 +83,15 @@ class Home:
         return {e: (self.state_of(e), dict(self._states.get(e, {}).get("attributes") or {}))
                 for e in entity_ids}
 
+    def entities(self) -> list[str]:
+        """Every known entity id."""
+        return list(self._states)
+
+    def area_words(self, entity_id: str) -> set[str]:
+        """Lowercase words of the names of the areas this entity is in."""
+        return {w for name, ents in self._areas.items() if entity_id in ents
+                for w in _norm(name).split()}
+
     def state_of(self, entity_id: str) -> str:
         return self._states.get(entity_id, {}).get("state", "unknown")
 

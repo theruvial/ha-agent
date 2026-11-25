@@ -140,6 +140,9 @@ def say(text):
 
 
 async def make_agent(*replies, **kwargs) -> tuple[HAAgent, FakeHA, FakeOllama]:
+    # Most tests are about the model's tool loop; the fast path would answer their plain commands
+    # first. test_fast.py turns it on.
+    kwargs.setdefault("fast_path", False)
     agent = HAAgent(ha_token="fake", **kwargs)
     fake = FakeHA()
     agent.ha = fake
