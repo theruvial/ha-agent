@@ -254,6 +254,12 @@ _TIMER_ASK = re.compile(
 _TIMER_DONE = re.compile(
     r"(?i)\b(?:set|started|starting|running|cancel(?:l)?ed|cancel(?:l)?ing|stopped|deleted|removed|"
     r"cleared|ends? at|will (?:go off|ring|end)|let you know|ping you)\b")
+# A refusal or a report of nothing: "Timers aren't set up here", "I can't set a timer",
+# "Nothing was cancelled", "No timer is running". The negation must sit right before the verb,
+# so "Timer set. It won't ring until 5" still counts as a claim.
+_TIMER_DENIED = re.compile(
+    r"(?i)(?:n't|\bnot|\bnever|\bno|\bnothing|\bunable to)\s+(?:\w+\s+){0,2}?"
+    r"(?:set|started|running|cancel(?:l)?ed|stopped|deleted|removed|cleared)\b")
 
 
 def asked_about_timers(text: str) -> bool:
@@ -278,6 +284,7 @@ def claims_timer_action(text: str) -> bool:
     for sentence in _SENTENCE.split(text):
         if sentence.rstrip().endswith("?") or _OFFER.search(sentence):
             continue
-        if _TIMER_WORD.search(sentence) and _TIMER_DONE.search(sentence):
+        # Drop only the negated part: "Pasta timer cancelled, nothing running now" still claims.
+        if _TIMER_WORD.search(sentence) and _TIMER_DONE.search(_TIMER_DENIED.sub(" ", sentence)):
             return True
     return False
