@@ -200,6 +200,7 @@ class Wiring(TempDir):
     async def agent(self, *replies, docs=False):
         agent, _, model = await make_agent(*replies, data_dir=self.dir,
                                            docs_dir=self.dir if docs else None)
+        self.addAsyncCleanup(agent.close)
         agent.notes.embedder = FakeEmbedder()
         if agent.docs:
             agent.docs.embedder = FakeEmbedder()

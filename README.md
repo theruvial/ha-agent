@@ -35,6 +35,11 @@ $env:HA_AGENT_DOCS_DIR = "C:\Users\you\Documents\Manuals"   # optional
 Notes and the document index are JSON files in `~/.golurk-agent` (`HA_AGENT_DATA_DIR`). Changed
 files are re-indexed at most once a minute, when a search runs.
 
+## Timers
+"Set a 10 minute timer for the pasta", "timer at 1730", "how long left?", "cancel the pasta".
+The host passes `HAAgent(on_timer=...)`, an `async (conversation_id, text)` function that delivers the
+alert (the terminal prints it). Timers are saved in `HA_AGENT_DATA_DIR` and survive a restart.
+
 ## Test without touching the house
 Unit tests (fake HA, fake Ollama, no network):
 ```powershell

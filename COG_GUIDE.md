@@ -49,7 +49,7 @@ Discord user ◀──reply + buttons── cog ◀─────────�
 ```python
 from ha_agent import HAAgent, HAError, Reply, ActionRecord
 
-agent = HAAgent()                      # reads env vars
+agent = HAAgent(on_timer=send_timer)   # reads env vars; on_timer: see "Timers" below
 await agent.start()                    # loads HA's action list + devices; raises HAError if HA is unreachable
 reply: Reply = await agent.chat(
     conversation_id: str,              # memory key; same id = it remembers the last 6 exchanges
@@ -118,6 +118,12 @@ exception inside it counts as **declined**.
   the cog loaded but answer messages with "Home Assistant isn't reachable", then try `start()` again
   on the next message. Don't crash the bot.
 - `cog_unload`: `await agent.close()`.
+- Timers: pass `on_timer`, an `async (conversation_id, text)` function, to `HAAgent(...)`. Each timer
+  calls it when it ends, with the id of the conversation that set it (`discord:<channel id>` or
+  `discord:dm:<user id>`) and a ready message like `⏰ Timer done: pasta (Thea)`. Map the id back to
+  the channel or DM and send the text. Without `on_timer`, `set_timer` refuses and the model says
+  timers aren't available. Timers are saved in `HA_AGENT_DATA_DIR` and re-armed by `start()`, so a
+  restart keeps them; one that ended while the bot was down fires on start, saying it's late.
 
 ### 2. Decide which messages go to the agent
 - **Only allowlisted Discord user IDs** may use it. Whoever can talk to this cog controls the
@@ -186,7 +192,7 @@ One model, three system prompts. Switching never reloads anything.
 
 | Mode | Does | Tools |
 |---|---|---|
-| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units, long-term notes, your documents. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert`, `save_note`, `search_notes`, `delete_note`, `search_docs` (only with `HA_AGENT_DOCS_DIR`) |
+| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units, long-term notes, your documents, timers. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert`, `save_note`, `search_notes`, `delete_note`, `search_docs` (only with `HA_AGENT_DOCS_DIR`), `set_timer`, `list_timers`, `cancel_timer` (need `on_timer`) |
 | `home` | Controls and reads Home Assistant | `status`, `find`, `use` |
 | `code` | Writes and explains code (answers only; it can't touch files) | none |
 

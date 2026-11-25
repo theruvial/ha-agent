@@ -10,7 +10,10 @@ async def ask(summary: str) -> bool:
 
 
 async def main() -> None:
-    agent = HAAgent()
+    async def timer_done(_conversation: str, text: str) -> None:
+        print(f"\n  {text}\nyou> ", end="", flush=True)
+
+    agent = HAAgent(on_timer=timer_done)
     try:
         await agent.start()
     except HAError as e:
