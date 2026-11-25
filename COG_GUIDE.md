@@ -42,7 +42,38 @@ Discord user ◀──reply + buttons── cog ◀─────────�
    You can also pass them as constructor arguments: `HAAgent(ha_url=..., ha_token=..., llm_url=..., model=...)`
    (`ollama_url=` still works as the old name). A down or failing model server raises `ha_agent.LLMError`
    (a `RuntimeError` whose message starts with "Model server" or "Ollama").
-3. The bot needs the **Message Content** privileged intent if it reads normal messages (not only slash commands).
+3. The model server, Strata, must be running before the agent gets a message. The cog doesn't start
+   it; it runs as a background service on the host. As it sits on 2026-11-25 (profile
+   `launch-iq1_m-32k`, Strata 0.1.48):
+
+   ```powershell
+   cd C:\Users\theruvial\AppData\Local\Strata\terminal\current
+   .\python\python.exe strata.py runtime start --profile launch-iq1_m-32k
+   ```
+
+   The profile's launch file is `C:\Users\theruvial\AppData\Local\Strata\launch\iq1_m-32k.json`.
+   It serves `qwen3.8-flash-next-coder-iq1_m` on `http://127.0.0.1:8080` (CUDA 12, GPU 0),
+   and runs the engine from `C:\Users\theruvial\AppData\Local\Strata\terminal\0.1.48.1` with these arguments:
+
+   ```
+   --pack C:\Users\theruvial\Documents\Strata\packs\coder-iq1_m
+   --native C:\Strata\models\coder-IQ1_M\Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
+   --ple-gguf C:\Strata\models\coder-IQ1_M\Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf
+   --expert-profile C:\Users\theruvial\AppData\Local\Strata\terminal\0.1.48.1\data\expert-profile-coder.bin
+   --expert-cache auto --prefill auto --spec 4 --max-context 32768 --kv k8v4
+   --resident-experts --vram-reserve-mib 1472
+   ```
+
+   - `--vram-reserve-mib 1472` keeps that much VRAM free for Windows and other apps. Strata sizes its
+     expert cache from free VRAM when it starts, so restart it after freeing VRAM (e.g. moving
+     another GPU program to the CPU) for it to take the space.
+   - To restart, run `runtime restart --profile launch-iq1_m-32k --plan --json` first. Then rerun
+     without `--plan`, passing `--if-owner-id` and `--if-instance-id` from the plan (both are
+     required) and `--startup-wait 600`. After an edit to the launch file, also pass
+     `--allow-source-migration` and `--if-source-sha256 <candidate_source_sha256>`.
+   - `runtime status --profile launch-iq1_m-32k` shows whether it's up. If it's down, `chat()`
+     raises `LLMError` (see §7).
+4. The bot needs the **Message Content** privileged intent if it reads normal messages (not only slash commands).
 
 ## The agent's interface (all the cog touches)
 
