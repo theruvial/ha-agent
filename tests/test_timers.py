@@ -54,6 +54,29 @@ class ClaimCheck(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(claims_timer_action(text))
 
+    def test_capability_lists_trip_the_reply_check(self):
+        # Why the gate below exists: describing timers reads like a claim.
+        from ha_agent.modes import claims_timer_action
+        self.assertTrue(claims_timer_action("I can control your lights, set timers and cancel them."))
+
+
+class TimerGate(unittest.TestCase):
+    def test_timer_requests_open_the_gate(self):
+        from ha_agent.modes import asked_about_timers
+        for text in ["set a timer for 10 minutes for the pasta", "cancel the pasta timer",
+                     "remind me to check the oven in 20 min", "wake me at 7", "alarm for 6am",
+                     "ping me in an hour", "tea for 4 minutes please", "how long is left?",
+                     "any reminders running?"]:
+            with self.subTest(text=text):
+                self.assertTrue(asked_about_timers(text))
+
+    def test_other_messages_keep_it_shut(self):
+        from ha_agent.modes import asked_about_timers
+        for text in ["what are your capabilities", "what can you do?", "turn off the bed fan",
+                     "how many minutes are in a day?", "what's the capital of France?", ""]:
+            with self.subTest(text=text):
+                self.assertFalse(asked_about_timers(text))
+
 
 class TimerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
