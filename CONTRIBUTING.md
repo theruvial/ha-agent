@@ -1,6 +1,6 @@
 # Contributing
 
-Same workflow as Thea's Astrabot repo.
+Thea's workflow for all her repos: a branch per change, merged through a GitHub pull request.
 
 ## Ask first
 
@@ -30,7 +30,8 @@ Name it `<type>/<short-topic>`:
 
 Topic: lowercase, words joined by hyphens, 2 to 4 words, no issue numbers or dates.
 One topic per branch. If a change needs another unmerged branch, branch from that one and
-merge them in order. (Branches made before 2026-11-25 use `feat/`; they keep their names.)
+base its pull request on that branch ("based on #N"); retarget it to `master` once that one
+merges. (Branches made before 2026-11-25 use `feat/`; they keep their names.)
 
 ## Commits
 
@@ -39,26 +40,20 @@ merge them in order. (Branches made before 2026-11-25 use `feat/`; they keep the
 - Body (optional) says why, and anything a reviewer would otherwise have to work out.
 - Run the tests before every commit: `py -3.14 -m unittest discover -s tests`.
 
-## Merging
+## Pull requests
 
-Only after Thea says so, merge locally into `master` with a merge commit, then push:
+`master` only changes through a merged pull request.
 
-```
-git switch master
-git merge --no-ff feature/x -m "Merge feature/x: <one-line summary>"
-git push origin master
-```
-
-Then delete the branch (local and on GitHub) and its worktree:
+- Push the branch and open one pull request for it, titled like a commit subject. The
+  description says what changed, why, and how it was tested.
+- Merge only when the tests pass and Thea says so, with a merge commit, deleting the branch:
 
 ```
-git branch -d feature/x
-git push origin --delete feature/x
-git worktree remove .claude/worktrees/x
+gh pr merge <number> --merge --delete-branch
 ```
 
-Merge only when the tests pass. GitHub pull requests are optional; pushing the merge
-closes any that are open for the branch.
+Then remove the worktree (`git worktree remove .claude/worktrees/x`) and update local
+`master` (`git switch master && git pull --ff-only`).
 
 ## Never commit
 
