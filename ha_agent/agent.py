@@ -116,7 +116,7 @@ def _expected_state(service: str) -> str | None:
 
 
 DEFAULT_LLM_URL = "http://127.0.0.1:8080/v1"     # Strata
-DEFAULT_MODEL = "qwen3.8-flash-next-gyro-gyro-s"   # what Strata reports; it serves whatever it loaded
+DEFAULT_MODEL = "qwen3.8-flash-next-coder-iq1_m"   # what Strata reports; it serves whatever it loaded
 
 
 class LLMError(RuntimeError):
