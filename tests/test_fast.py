@@ -60,6 +60,19 @@ class Rules(unittest.IsolatedAsyncioTestCase):
         p = self.plan("set a timer for 10 minutes for the pasta")
         self.assertEqual((p.duration, p.label), ("10 minutes", "pasta"))
 
+    def test_temperature_asked_many_ways(self):
+        # Live: "what the temperature in the bedroom" (no 's) missed and took the model 142 s.
+        for text in ["what the temperature in the bedroom", "whats the temp in the bedroom?",
+                     "temperature in the bedroom", "how warm is the bedroom", "how warm is it in the bedroom?",
+                     "bedroom temperature?", "what's the bedroom's temperature"]:
+            with self.subTest(text=text):
+                p = self.plan(text)
+                self.assertIsNotNone(p)
+                self.assertEqual((p.kind, p.targets), ("measure", ["sensor.bedroom_temperature"]))
+        for text in ["set the bedroom temperature", "what is the temperature", "what the heck is going on"]:
+            with self.subTest(text=text):
+                self.assertIsNone(self.plan(text))
+
     def test_pronouns_use_the_last_device(self):
         p = self.plan("turn it back on", last=["switch.bedroom_bed_fan_socket"])
         self.assertEqual((p.action, p.targets), ("homeassistant.turn_on", ["switch.bedroom_bed_fan_socket"]))
