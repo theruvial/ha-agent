@@ -68,6 +68,23 @@ class CalcArgs(BaseModel):
     expression: str
 
 
+class NoteArgs(BaseModel):
+    text: str = Field(description="The fact to keep, written so it makes sense on its own later, "
+                                  "e.g. 'The spare house key is under the blue flowerpot'")
+
+
+class NoteSearchArgs(BaseModel):
+    query: str = Field(description="What to look for, e.g. 'spare key'")
+
+
+class NoteIdArgs(BaseModel):
+    note_id: int = Field(description="The note number from search_notes")
+
+
+class DocsArgs(BaseModel):
+    query: str = Field(description="A question or topic, e.g. 'dishwasher error E24'")
+
+
 # name -> (description, args schema)
 SPECS: dict[str, tuple[str, type[BaseModel]]] = {
     "status": ("Get the current state of a device or every device in an area.", StatusArgs),
@@ -87,4 +104,10 @@ SPECS: dict[str, tuple[str, type[BaseModel]]] = {
     "convert": ("Convert units: length, weight, volume, cooking measures, area, speed, temperature, "
                 "data size, time. Not currency.", ConvertArgs),
     "calc": ("Calculate a math expression exactly, e.g. '17.5 * 12 / 100' or 'sqrt(2) ^ 3'.", CalcArgs),
+    "save_note": ("Save a fact the user wants remembered, for any later conversation.", NoteArgs),
+    "search_notes": ("Search saved notes by meaning. Returns matching notes with their numbers.",
+                     NoteSearchArgs),
+    "delete_note": ("Delete a saved note by its number (from search_notes).", NoteIdArgs),
+    "search_docs": ("Search the user's own documents folder by meaning. Returns passages with "
+                    "their file names.", DocsArgs),
 }

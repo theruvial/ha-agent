@@ -34,6 +34,10 @@ Discord user ◀──reply + buttons── cog ◀─────────�
    | `HA_AGENT_LLM_URL` | no | `http://127.0.0.1:8080/v1` (Strata). A URL ending in `/v1` is spoken to as OpenAI-compatible; anything else (e.g. `http://localhost:11434`) as Ollama. `OLLAMA_URL` is read too, as the old name. |
    | `HA_AGENT_MODEL` | no | `qwen3.8-flash-next-coder-iq1_m` (Strata serves whatever it loaded; the name only matters for Ollama) |
    | `HA_AGENT_LLM_KEY` | no | API key for the model server; Strata on `--access local` needs none |
+   | `HA_AGENT_EMBED_URL` | no | `http://127.0.0.1:11434`: Ollama, which serves `nomic-embed-text` (on the CPU) for notes and document search |
+   | `HA_AGENT_EMBED_MODEL` | no | `nomic-embed-text` |
+   | `HA_AGENT_DATA_DIR` | no | `~/.golurk-agent`: where `notes.json` and `docs_index.json` live |
+   | `HA_AGENT_DOCS_DIR` | no | A folder of your files (txt, md, html, code; PDF if `pypdf` is installed) for `search_docs`. Unset = no document search. |
 
    You can also pass them as constructor arguments: `HAAgent(ha_url=..., ha_token=..., llm_url=..., model=...)`
    (`ollama_url=` still works as the old name). A down or failing model server raises `ha_agent.LLMError`
@@ -182,7 +186,7 @@ One model, three system prompts. Switching never reloads anything.
 
 | Mode | Does | Tools |
 |---|---|---|
-| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert` |
+| `general` (**default**) | Everyday questions, web lookups, math, dates, time zones, units, long-term notes, your documents. Hands smart-home messages to `home` and coding to `code` automatically, per message | `switch_mode`, `web_search`, `open_url` (paged, with `find`), `calc`, `days_between`, `date_add`, `time_in`, `convert`, `save_note`, `search_notes`, `delete_note`, `search_docs` (only with `HA_AGENT_DOCS_DIR`) |
 | `home` | Controls and reads Home Assistant | `status`, `find`, `use` |
 | `code` | Writes and explains code (answers only; it can't touch files) | none |
 
