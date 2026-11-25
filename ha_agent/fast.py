@@ -236,15 +236,23 @@ def answer_status(home, plan: Plan) -> str | None:
     return f"{'Yes' if yes else 'No'}, {home.name_of(eid)} is {detail}."
 
 
-_MEASURE = re.compile(r"^(?:what's|what is|whats|how)\s+(?:the\s+)?"
-                      r"(?P<q>temperature|temp|humidity|warm|hot|cold|humid)\s+"
-                      r"(?:is it\s+)?(?:in|of|at)\s+" + _ARTICLE + r"(?P<w>.+)$")
+# "what's / what / tell me the temperature in the bedroom", "temperature in the bedroom",
+# "how warm is (it in) the bedroom", "bedroom temperature". Typed in a hurry, the "'s" goes
+# missing ("what the temperature in the bedroom"), so a bare "what" counts too.
+_MEASURE = [
+    re.compile(r"^(?:(?:what's|what is|whats|what|tell me|how)\s+)?(?:the\s+)?"
+               r"(?P<q>temperature|temp|humidity|warm|hot|cold|humid)\s+"
+               r"(?:is it\s+)?(?:in|of|at)\s+" + _ARTICLE + r"(?P<w>.+)$"),
+    re.compile(r"^how\s+(?P<q>warm|hot|cold|humid)\s+is\s+(?:it\s+in\s+)?" + _ARTICLE + r"(?P<w>.+)$"),
+    re.compile(r"^(?:(?:what's|what is|whats|what|tell me)\s+)?" + _ARTICLE +
+               r"(?P<w>.+?)(?:'s)?\s+(?P<q>temperature|temp|humidity)$"),
+]
 _QUANTITY = {"temperature": "temperature", "temp": "temperature", "warm": "temperature",
              "hot": "temperature", "cold": "temperature", "humidity": "humidity", "humid": "humidity"}
 
 
 def _measure(t, question, home, catalog, last):
-    m = _MEASURE.match(t)
+    m = next((m for rx in _MEASURE if (m := rx.match(t))), None)
     if not m:
         return None
     q = _QUANTITY[m["q"]]
