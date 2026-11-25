@@ -3,7 +3,7 @@ name = "ha-agent"
 version = "0.1.0"
 description = "Small local Home Assistant agent for Qwen via Ollama: status / find / use tools."
 requires-python = ">=3.11"
-dependencies = ["aiohttp>=3.9", "langchain>=1.5", "langchain-ollama>=1.2", "langchain-openai>=1.1", "ddgs", "truststore"]
+dependencies = ["aiohttp>=3.9", "langchain>=1.5", "langchain-ollama>=1.2", "langchain-openai>=1.1", "ddgs", "truststore", "tzdata; sys_platform == 'win32'", "beautifulsoup4>=4.12"]
 
 [build-system]
 requires = ["setuptools>=68"]

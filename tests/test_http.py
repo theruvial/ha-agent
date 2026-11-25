@@ -162,6 +162,26 @@ class OpenUrl(unittest.IsolatedAsyncioTestCase):
                 out = await web.open_url(srv.url + "/", s)
         self.assertIn("hello", out)
 
+    async def test_long_streamed_page_is_read_to_the_end(self):
+        # aiohttp's content.read(n) stopped at the first chunk: a 135K docs page came back as 21K.
+        async def page(request):
+            resp = aweb.StreamResponse(headers={"Content-Type": "text/html; charset=utf-8"})
+            await resp.prepare(request)
+            await resp.write(b"<html><title>T</title><body><main>")
+            for i in range(200):
+                await resp.write(f"<p>paragraph {i} ".encode() + b"x" * 500 + b"</p>")
+                await asyncio.sleep(0)
+            await resp.write(b"<p>THE LAST LINE</p></main></body></html>")
+            return resp
+
+        async with LocalServer([aweb.get("/", page)]) as srv, aiohttp.ClientSession() as s:
+            async def public(_):
+                return True
+
+            with mock.patch.object(web, "_public", public):
+                out = await web.open_url(srv.url + "/", s, find="THE LAST LINE")
+        self.assertIn("1 match(es)", out)
+
     async def test_local_addresses_stay_blocked(self):
         async with aiohttp.ClientSession() as s:
             for url in ("http://127.0.0.1:8123/", "http://192.168.4.229/api/states", "http://[::1]/"):

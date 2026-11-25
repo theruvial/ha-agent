@@ -30,7 +30,7 @@ from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 
-from . import web
+from . import everyday, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
@@ -306,8 +306,8 @@ class HAAgent:
 
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
         messages = start
-        audited = False
-        for _ in range(4):   # a handoff, one retry after a broken call, one audit; never a loop
+        audited = nudged = False
+        for _ in range(5):   # a handoff, a retry after a broken call, a text-call nudge, an audit; never a loop
             result = await self._invoke(self._agent(mode_name, think), messages, turn)
             last = result["messages"][-1]
             if isinstance(last, ToolMessage) and last.name == "switch_mode":
@@ -322,6 +322,16 @@ class HAAgent:
                 messages = result["messages"] + [HumanMessage(
                     f"[Your call to {names} had arguments that weren't a JSON object. "
                     "Fix the call, or answer without it.]")]
+            elif (isinstance(last, AIMessage) and not last.tool_calls and not nudged
+                  and "<tool_call>" in _text(last)):
+                # A call written as text, usually to a tool that doesn't exist (an HA action name
+                # like homeassistant.turn_off instead of use). The server can't parse it, so it
+                # arrives as the "answer". Point at the real tools once.
+                nudged = True
+                names = ", ".join(MODES[mode_name].tools) or "none"
+                messages = result["messages"] + [HumanMessage(
+                    f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
+                    "Call one of them, or answer without tools.]")]
             elif mode_name == "general" and not audited and claims_device_action(_text(last)):
                 # General has no device tools, so "I'll turn them on" is made up. Answer the same
                 # message in home mode, which can actually do it (or say why not).
@@ -416,8 +426,22 @@ class HAAgent:
         async def web_search(query: str, runtime: ToolRuntime) -> str:
             return await self._counted(runtime, web.web_search(query))
 
-        async def open_url(url: str, runtime: ToolRuntime) -> str:
-            return await self._counted(runtime, web.open_url(url, self._session()))
+        async def open_url(url: str, runtime: ToolRuntime, page: int = 1, find: str = "") -> str:
+            return await self._counted(runtime, web.open_url(url, self._session(), page, find))
+
+        async def days_between(start: str, runtime: ToolRuntime, end: str = "") -> str:
+            return await self._counted(runtime, _ready(everyday.days_between(start, end)))
+
+        async def date_add(date: str, runtime: ToolRuntime, days: int = 0, weeks: int = 0,
+                           months: int = 0, years: int = 0) -> str:
+            return await self._counted(runtime, _ready(everyday.date_add(date, days, weeks, months, years)))
+
+        async def time_in(to_zone: str, runtime: ToolRuntime, time: str = "now",
+                          from_zone: str = "local") -> str:
+            return await self._counted(runtime, _ready(everyday.time_in(time, from_zone, to_zone)))
+
+        async def convert(value: float, from_unit: str, to_unit: str, runtime: ToolRuntime) -> str:
+            return await self._counted(runtime, _ready(everyday.convert(value, from_unit, to_unit)))
 
         async def calc(expression: str, runtime: ToolRuntime) -> str:
             return await self._counted(runtime, _ready(web.calc(expression)))
@@ -427,7 +451,8 @@ class HAAgent:
             return f"switching to {mode}"
 
         fns = {"status": status, "find": find, "use": use, "web_search": web_search,
-               "open_url": open_url, "calc": calc, "switch_mode": switch_mode}
+               "open_url": open_url, "calc": calc, "switch_mode": switch_mode,
+               "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert}
         return {name: StructuredTool.from_function(
                     coroutine=fns[name], name=name, description=desc, args_schema=schema,
                     # switch_mode ends general's run; _chat restarts the message in the new mode.
