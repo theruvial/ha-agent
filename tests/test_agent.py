@@ -281,9 +281,18 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
     async def test_device_check_runs_once_only(self):
         claim = say("I've switched the fan off.")
         agent, _, ollama = await make_agent(claim, claim)
-        reply = await agent.chat("c", "ugh")
+        reply = await agent.chat("c", "ugh, the fan")
         self.assertEqual(len(ollama.requests), 2)      # the answer, then one send-back; no third try
         self.assertEqual(reply.text, "I've switched the fan off.")
+
+    async def test_a_capability_list_is_not_sent_back(self):
+        # Live: "what are your capabilities" was sent back, and the model apologised for a
+        # change nobody asked about.
+        listing = "I turn lights on and off, set the thermostat, and answer everyday questions."
+        agent, _, ollama = await make_agent(say(listing))
+        reply = await agent.chat("c", "what are your capabilities")
+        self.assertEqual(len(ollama.requests), 1)
+        self.assertEqual(reply.text, listing)
 
     async def test_a_status_report_after_a_device_tool_is_not_checked(self):
         agent, _, ollama = await make_agent(
