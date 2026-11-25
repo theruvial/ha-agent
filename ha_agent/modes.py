@@ -133,7 +133,7 @@ def claims_device_action(text: str) -> bool:
     for sentence in _SENTENCE.split(text):
         if sentence.rstrip().endswith("?") or _OFFER.search(sentence):
             continue        # an offer leaves it to the user: "Want me to turn them on?"
-        if _CLAIM.search(sentence):
+        if _CLAIM.search(sentence) or _DONE.search(sentence):
             return True
     return False
 
@@ -147,6 +147,15 @@ _CLAIM = re.compile(
     r"(?:\s+(?:just|also|now|already|quickly|go ahead and|gone ahead and|going to))*\s+"
     r"(?:turn|switch|dim|brighten|set|lower|raise|lock|unlock|mute|unmute|open|close|start|stop)"
     r"(?:s|ed|ing|ped|ping|med|ming)?\b")
+# Claims without "I": "Bed fan is now on!", "Turned on the bed fan.", "Done, the fan's on."
+# General mode can't read device states either, so these are made up too.
+# No "set": as the first word it's usually an instruction ("Set a reminder in...").
+_DEVICE_VERB_PAST = r"(?:turned|switched|dimmed|brightened|lowered|raised|locked|unlocked|muted|unmuted)"
+_DONE = re.compile(
+    r"(?i)(?:^\W*(?:(?:done|ok(?:ay)?|all set|there you go|sure)\b\W*)?" + _DEVICE_VERB_PAST + r"\b"
+    r"|\b(?:is|are|'s|'re)\s+(?:now\s+(?:on|off)\b|(?:on|off)\s+now\b)"
+    r"|\b(?:has|have)\s+been\s+" + _DEVICE_VERB_PAST + r"\b"
+    r"|^\W*(?:done|all set)\W*$)")
 _OFFER = re.compile(
     r"(?i)\b(?:if you(?:'d| would)? (?:like|want|prefer)|want me to|(?:do|would) you (?:want|like) me to|"
     r"shall i|should i|let me know|just say|say the word)\b")
