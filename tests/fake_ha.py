@@ -136,7 +136,7 @@ async def main():
             ok = any(c[0] in actions and (eid is None or eid in c[1])
                      and all(c[2].get(k) == v for k, v in opts.items()) for c in CALLS)
         passed += ok
-        print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} ({r.seconds:.1f}s, {r.tool_calls} tools)")
+        print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} ({r.seconds:.1f}s, {r.tool_calls} tools, via {r.routed_by or 'model'})")
         print(f"       calls={CALLS} asked={asked}")
         print(f"       reply={r.text!r}")
     print(f"\n{passed}/{len(CASES)} passed (home actions, starting in general mode)\n")
@@ -182,6 +182,8 @@ async def main():
 
     for name, t in agent._tools.items():
         t.coroutine = recorded(name, t.coroutine)
+    # This part checks that the model loads tool groups; the fast path would answer first.
+    agent.fast_path = False
     lpass = 0
     for i, (prompt, group, tool) in enumerate(loading):
         ran.clear()
