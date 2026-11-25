@@ -3,8 +3,10 @@
 Records every service call so we can check the model picked the right action/target/options.
 """
 import asyncio
+import functools
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("HA_TOKEN", "fake")
@@ -108,7 +110,11 @@ CASES = [
 
 
 async def main():
-    agent = HAAgent(ha_token="fake")
+    # A scratch data folder, so timers and notes from this run never land in the real one.
+    data = tempfile.mkdtemp(prefix="golurk-fake-ha-")
+    fired = []
+    agent = HAAgent(ha_token="fake", data_dir=data,
+                    on_timer=lambda cid, text: fired.append((cid, text)))
     agent.ha = FakeHA()
     agent.home.ha = agent.ha
     await agent.start()
@@ -135,16 +141,17 @@ async def main():
         print(f"       reply={r.text!r}")
     print(f"\n{passed}/{len(CASES)} passed (home actions, starting in general mode)\n")
 
-    # General-mode routing: (message, expected mode). One shared conversation, so follow-ups count.
+    # Routing: (message, expected mode). General runs the house itself; only code is a handoff.
+    # One shared conversation, so follow-ups count.
     routing = [
         ("what's the capital of France?", "general"),
         ("write a python function that reverses a string", "code"),
-        ("turn off the bed fan", "home"),
-        ("actually turn it back on", "home"),
+        ("turn off the bed fan", "general"),
+        ("actually turn it back on", "general"),
         ("give me a quick dinner idea", "general"),
         ("why does my javascript say undefined is not a function", "code"),
-        ("is anything still on in the bedroom?", "home"),
-        ("make the purifier quieter", "home"),
+        ("is anything still on in the bedroom?", "general"),
+        ("make the purifier quieter", "general"),
     ]
     rpass = 0
     for prompt, want in routing:
@@ -155,7 +162,37 @@ async def main():
         print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} -> {r.mode} via {r.routed_by or '-'} "
               f"({r.seconds:.1f}s) calls={CALLS}")
         print(f"       reply={r.text[:120]!r}")
-    print(f"\n{rpass}/{len(routing)} routed correctly")
+    print(f"\n{rpass}/{len(routing)} routed correctly\n")
+
+    # Tool loading: (message, group that must end up loaded, tool that must have run).
+    # Each in a fresh conversation, which starts with only the home tools bound.
+    loading = [
+        ("set a timer for 10 minutes for the pasta", "timers", "set_timer"),
+        ("how many days from 2026-01-01 to 2026-03-01?", "math", "days_between"),
+        ("what's 17.5% of 2340?", "math", "calc"),
+    ]
+    ran = []
+
+    def recorded(name, fn):
+        @functools.wraps(fn)   # keeps the signature LangChain reads to inject the runtime
+        async def run(*args, **kwargs):   # note every tool the model runs
+            ran.append(name)
+            return await fn(*args, **kwargs)
+        return run
+
+    for name, t in agent._tools.items():
+        t.coroutine = recorded(name, t.coroutine)
+    lpass = 0
+    for i, (prompt, group, tool) in enumerate(loading):
+        ran.clear()
+        r = await agent.chat(f"load{i}", prompt)
+        loaded = agent.loaded_groups(f"load{i}")
+        ok = group in loaded and tool in ran
+        lpass += ok
+        print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} ({r.seconds:.1f}s, {r.tool_calls} tools) "
+              f"loaded={sorted(loaded)} ran={ran}")
+        print(f"       reply={r.text[:120]!r}")
+    print(f"\n{lpass}/{len(loading)} loaded and used the right tool")
     await agent.close()
 
 
