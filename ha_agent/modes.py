@@ -204,6 +204,29 @@ def route(text: str, device_words: set[str]) -> str | None:
 
 
 # ---------- action-claim check (general mode has no device tools) ----------
+# Messages that could ask for a device change without naming a device: "put them back on",
+# "kill it", "it's too dark in here", or a yes to "Want me to turn the fan on?".
+_DEVICE_ASK = re.compile(
+    r"(?i)\b(?:turn|switch|dim|brighten|lower|raise|lock|unlock|mute|unmute|open|close|toggle|"
+    r"kill|put|start|stop|set)\b|\b(?:on|off)\s*[.!]*$|"
+    r"\b(?:dark|bright|hot|cold|warm|chilly|stuffy|loud|quiet|noisy)\b|"
+    r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|do it|go ahead|go for it)\b")
+
+
+def asked_about_devices(text: str, device_words: set[str]) -> bool:
+    """True when the user's message could be asking to change something in the home, so a reply
+    saying it did is worth checking.
+
+    claims_device_action only reads the reply, and a capability list ("I turn lights on and off,
+    set the thermostat...") reads like a claim. Without this gate, "what are your capabilities?"
+    was sent back and the model apologised for a change nobody asked about.
+    """
+    low = (text or "").lower().replace("’", "'")
+    words = set(_W.findall(low))
+    return bool(words & _HOME_WORDS or words & device_words or any(p in low for p in _HOME_PHRASES)
+                or _DEVICE_ASK.search(low))
+
+
 def claims_device_action(text: str) -> bool:
     """True when a reply says it changed, or is about to change, something in the home.
 

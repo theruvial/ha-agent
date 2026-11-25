@@ -40,8 +40,8 @@ from . import everyday, fast, learn, memory, timers, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, asked_about_timers,
-                    claims_device_action, claims_timer_action, group_of, route, system_prompt)
+from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, asked_about_devices,
+                    asked_about_timers, claims_device_action, claims_timer_action, group_of, route, system_prompt)
 from .tools import SPECS, model_schema
 
 # Actions that change physical security or HA itself: the agent asks before running them.
@@ -460,6 +460,7 @@ class HAAgent:
                     "nothing changed. Call set_timer, list_timers or cancel_timer now, or tell the "
                     "user it wasn't done.]")]
             elif (mode_name == "general" and not device_checked and not turn.device_calls
+                  and asked_about_devices(text, self.home.device_words())
                   and claims_device_action(_text(last))):
                 # "I've turned them on" with no device tool run: nothing changed. Send it back once.
                 log.info("claimed a device action without a device tool; sending it back")

@@ -4,7 +4,7 @@ import unittest
 from helpers import FakeHA, fake_ha
 
 from ha_agent.home import Home
-from ha_agent.modes import claims_device_action, route
+from ha_agent.modes import asked_about_devices, claims_device_action, route
 
 # Read-only entities every real Home Assistant has, named the way HA names them.
 EVERYDAY_NAMED = [
@@ -71,6 +71,28 @@ class ActionClaims(unittest.TestCase):
                      "Done reading? Here's a summary."):
             with self.subTest(text=text):
                 self.assertFalse(claims_device_action(text))
+
+
+class DeviceGate(unittest.TestCase):
+    """The claim check only runs when the user's message could be asking for a device change."""
+    WORDS = {"bedroom", "roku", "purifier", "strip"}
+
+    def test_device_requests_open_the_gate(self):
+        for text in ("turn off the bed fan", "it's too dark in here", "put them back on", "kill it",
+                     "lights out", "the roku please", "yes", "do it", "go ahead",
+                     "can you make the bedroom cosier", "fan off!"):
+            with self.subTest(text=text):
+                self.assertTrue(asked_about_devices(text, self.WORDS))
+
+    def test_other_messages_keep_it_shut(self):
+        for text in ("what are your capabilities", "what can you do?", "what's the capital of France?",
+                     "give me a quick dinner idea", "how many days until christmas", ""):
+            with self.subTest(text=text):
+                self.assertFalse(asked_about_devices(text, self.WORDS))
+
+    def test_capability_lists_trip_the_reply_check(self):
+        # Why the gate exists: describing what it can do reads like a claim.
+        self.assertTrue(claims_device_action("I turn lights on and off, set the thermostat and more."))
 
 
 if __name__ == "__main__":
