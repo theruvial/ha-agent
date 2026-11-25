@@ -39,8 +39,8 @@ from . import everyday, memory, timers, web
 from .catalog import Catalog
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, claims_device_action,
-                    claims_timer_action, group_of, route, system_prompt)
+from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, asked_about_timers,
+                    claims_device_action, claims_timer_action, group_of, route, system_prompt)
 from .tools import SPECS, model_schema
 
 # Actions that change physical security or HA itself: the agent asks before running them.
@@ -405,7 +405,7 @@ class HAAgent:
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
             elif (mode_name == "general" and not timer_checked and not turn.timer_calls
-                  and claims_timer_action(_text(last))):
+                  and asked_about_timers(text) and claims_timer_action(_text(last))):
                 # "Pasta timer cancelled" with no timer tool run: nothing changed. Send it back once.
                 timer_checked = True
                 messages = result["messages"] + [HumanMessage(

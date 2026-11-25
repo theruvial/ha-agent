@@ -245,9 +245,26 @@ _OFFER = re.compile(
 
 # ---------- timer-claim check ----------
 _TIMER_WORD = re.compile(r"(?i)\b(?:timers?|alarms?|countdowns?)\b")
+# Timer requests that don't say "timer": reminders, wake-ups, "in 10 minutes", "for 20 min",
+# "how long is left". A bare "minutes" doesn't count ("how many minutes in a day?").
+_TIMER_ASK = re.compile(
+    r"(?i)\b(?:remind(?:er|ers)?|wake me|"
+    r"(?:in|for|after)\s+(?:a|an|half an?|a few|\d+(?:\.\d+)?)\s*(?:secs?|seconds?|mins?|minutes?|hrs?|hours?)\b|"
+    r"how (?:long|much time)(?: is| has)? (?:left|remaining)|time (?:left|remaining))")
 _TIMER_DONE = re.compile(
     r"(?i)\b(?:set|started|starting|running|cancel(?:l)?ed|cancel(?:l)?ing|stopped|deleted|removed|"
     r"cleared|ends? at|will (?:go off|ring|end)|let you know|ping you)\b")
+
+
+def asked_about_timers(text: str) -> bool:
+    """True when the user's message puts a timer in play, so a reply about timers may be a claim.
+
+    claims_timer_action only reads the reply, and "I can set timers" reads like "timer set".
+    Without this gate, "what are your capabilities?" got sent back to the model, which then
+    called list_timers and answered "no timers are running" instead of the question.
+    """
+    text = (text or "").replace("’", "'")
+    return bool(_TIMER_WORD.search(text) or _TIMER_ASK.search(text))
 
 
 def claims_timer_action(text: str) -> bool:
