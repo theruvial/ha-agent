@@ -33,6 +33,20 @@ class Dates(unittest.TestCase):
         self.assertEqual(e.date_add("tomorrow", now=NOW), "2026-11-25 (Wednesday)")
         self.assertEqual(e.date_add("March 5th, 2027"), "2027-03-05 (Friday)")
 
+    def test_yearless_date_is_the_next_one(self):
+        # Justin's bug: "days until Jan 23" asked in November counted back to last January.
+        out = e.days_between("today", "Jan 23rd", now=NOW)
+        self.assertIn("From 2026-11-24 to 2027-01-23: 60 days", out)
+        self.assertIn("taken as the next one, 2027-01-23", out)
+        self.assertIn("60 days", e.days_between("January 23", now=NOW))   # model put it in start
+        self.assertIn("to 2026-12-25: 31 days", e.days_between("today", "December 25", now=NOW))
+
+    def test_yearless_today_and_leap_day(self):
+        self.assertIn("0 days", e.days_between("today", "Nov 24", now=NOW))
+        self.assertTrue(e.date_add("Feb 29", now=NOW).startswith("2028-02-29 (Tuesday)"))
+        self.assertTrue(e.date_add("March 5", now=NOW).startswith("2027-03-05 (Friday)"))
+        self.assertEqual(e.date_add("2026-03-05", now=NOW), "2026-03-05 (Thursday)")   # a year: no note
+
     def test_bad_date_is_an_error_string(self):
         self.assertTrue(e.days_between("someday").startswith("error:"))
         self.assertTrue(e.date_add("2026-01-01", years=10**9).startswith("error:"))

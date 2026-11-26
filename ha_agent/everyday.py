@@ -20,8 +20,24 @@ _FORMATS = ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H%M", "%Y
             "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y", "%B %d", "%b %d", "%H:%M", "%H%M")
 
 
-def _parse(text: str, now: datetime | None = None) -> datetime:
-    """A date or date-time from common spellings. Raises ValueError with a readable message."""
+def _next_occurrence(month: int, day: int, now: datetime) -> datetime:
+    """A date written without a year: its next occurrence, today included. "Jan 23" asked in
+    November is next January, not ten months ago; Feb 29 waits for the next leap year."""
+    today = now.date()
+    for year in range(now.year, now.year + 9):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:                         # Feb 29 outside a leap year
+            continue
+        if candidate >= today:
+            return datetime(year, month, day)
+    raise ValueError(f"no year has {month}/{day}")
+
+
+def _parse(text: str, now: datetime | None = None, notes: list[str] | None = None) -> datetime:
+    """A date or date-time from common spellings. Raises ValueError with a readable message.
+    A date without a year is its next occurrence; when `notes` is given, a line saying which
+    year was picked is appended, so the reply can show the assumption."""
     now = now or datetime.now()
     raw = (text or "").strip()
     low = raw.lower()
@@ -35,15 +51,19 @@ def _parse(text: str, now: datetime | None = None) -> datetime:
     clean = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", raw.replace(",", " "))
     clean = " ".join(clean.split())
     for fmt in _FORMATS:
-        # "March 5" means this year. The year goes into the parse itself: strptime without one
-        # is ambiguous (Feb 29 fails) and warns on Python 3.14+.
+        # "March 5" means the next March 5. The parse borrows leap year 2000 so Feb 29 reads:
+        # strptime without a year is ambiguous (Feb 29 fails) and warns on Python 3.14+.
         yearless = "%d" in fmt and "%Y" not in fmt
         try:
-            dt = datetime.strptime(f"{clean} {now.year}", f"{fmt} %Y") if yearless else datetime.strptime(clean, fmt)
+            dt = datetime.strptime(f"{clean} 2000", f"{fmt} %Y") if yearless else datetime.strptime(clean, fmt)
         except ValueError:
             continue
         if "%d" not in fmt:                        # a bare time means today
             return now.replace(hour=dt.hour, minute=dt.minute, second=0, microsecond=0)
+        if yearless:
+            dt = _next_occurrence(dt.month, dt.day, now)
+            if notes is not None:
+                notes.append(f"{raw!r} has no year, so it was taken as the next one, {dt:%Y-%m-%d}")
         return dt
     raise ValueError(f"couldn't read the date {raw!r}; write it like 2026-08-17 or 2026-08-17 14:30")
 
@@ -65,9 +85,10 @@ def _n(n: int, word: str) -> str:
 
 
 def days_between(start: str, end: str = "", now: datetime | None = None) -> str:
+    notes: list[str] = []
     try:
-        a = _parse(start, now)
-        b = _parse(end, now) if (end or "").strip() else (now or datetime.now()).replace(
+        a = _parse(start, now, notes)
+        b = _parse(end, now, notes) if (end or "").strip() else (now or datetime.now()).replace(
             hour=0, minute=0, second=0, microsecond=0)
     except ValueError as e:
         return f"error: {e}"
@@ -86,18 +107,21 @@ def days_between(start: str, end: str = "", now: datetime | None = None) -> str:
     parts = [_n(n, w) for n, w in ((years, "year"), (months, "month"), (days, "day")) if n]
     hours = total.seconds // 3600
     extra = f" and {hours} hours" if hours else ""
+    note = "".join(f" ({n})" for n in notes)
     return (f"From {_show(a)} to {_show(b)}{sign}: {total.days} days{extra} "
-            f"({_n(total.days // 7, 'week')} {_n(total.days % 7, 'day')}) = {', '.join(parts) or '0 days'}")
+            f"({_n(total.days // 7, 'week')} {_n(total.days % 7, 'day')}) = {', '.join(parts) or '0 days'}"
+            f"{note}")
 
 
 def date_add(day: str, days: int = 0, weeks: int = 0, months: int = 0, years: int = 0,
              now: datetime | None = None) -> str:
+    notes: list[str] = []
     try:
-        base = _parse(day, now)
+        base = _parse(day, now, notes)
         out = _add_months(base, 12 * int(years) + int(months)) + timedelta(days=int(days), weeks=int(weeks))
     except (ValueError, OverflowError) as e:
         return f"error: {e}"
-    return f"{_show(out)} ({out.strftime('%A')})"
+    return f"{_show(out)} ({out.strftime('%A')})" + "".join(f" ({n})" for n in notes)
 
 
 # ---------- time zones ----------
