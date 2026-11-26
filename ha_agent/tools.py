@@ -65,7 +65,7 @@ class UrlArgs(BaseModel):
 
 
 class DaysArgs(BaseModel):
-    start: str = Field(description="e.g. '2026-08-17' or 'today'")
+    start: str = Field(description="e.g. '2026-08-17' or 'today'; a date without a year is its next occurrence")
     end: str = Field("", description="Leave out for today")
 
 
