@@ -59,6 +59,8 @@ SECURITY_DOMAINS = {"lock", "cover", "alarm_control_panel"}
 CLIP_CHARS = 800    # longer assistant answers are clipped in history (see _clip)
 
 ConfirmFn = Callable[[str], Awaitable[bool]]
+StepFn = Callable[[dict], None]   # chat(on_step=): gets one plain dict per step (see _Steps)
+STEP_RESULT_CHARS = 4000          # safety cap on a tool result sent to on_step
 log = logging.getLogger(__name__)
 
 
@@ -100,6 +102,16 @@ class Turn:
     conversation_id: str = ""      # where a timer's alert goes
     timer_calls: int = 0           # timer tools run this message (see claims_timer_action)
     device_calls: int = 0          # status/find/use run this message (see claims_device_action)
+    on_step: StepFn | None = None  # chat(on_step=); travels per message, never in the cached agents
+
+    def emit(self, kind: str, **data) -> None:
+        """Send one step to on_step. A failing callback is logged and never breaks the answer."""
+        if self.on_step is None:
+            return
+        try:
+            self.on_step({"type": kind, **data})
+        except Exception:
+            log.exception("on_step failed")
 
 
 async def _ready(value: str) -> str:
@@ -200,6 +212,43 @@ class _ToolLoading(AgentMiddleware):
             log.info("%s called before its group was loaded; loading %s", name, group)
             self.agent._loaded.setdefault(cid, set()).add(group)
         return await handler(request)
+
+
+class _Steps(AgentMiddleware):
+    """Reports each model call and each finished tool call to the message's on_step, as it happens.
+
+    Outermost middleware, so it sees what the model really returned and what the model is told
+    back. It changes nothing: requests and responses pass through untouched. A call that
+    ToolCallLimitMiddleware refuses never reaches the tool wrapper, so it gets no `tool` event
+    (it shows up only in the `model` event's calls).
+    """
+
+    async def awrap_model_call(self, request, handler):
+        response = await handler(request)
+        turn = request.runtime.context
+        if turn.on_step is not None:
+            msgs = getattr(response, "result", None) or [response]
+            msg = next((m for m in msgs if isinstance(m, AIMessage)), None)
+            if msg is not None:
+                turn.emit("model", thinking=str(msg.additional_kwargs.get("reasoning_content") or ""),
+                          calls=[{"id": c.get("id"), "name": c.get("name"), "args": c.get("args")}
+                                 for c in msg.tool_calls])
+        return response
+
+    async def awrap_tool_call(self, request, handler):
+        result = await handler(request)
+        turn = request.runtime.context
+        if turn.on_step is not None:
+            if isinstance(result, ToolMessage):
+                content = _text(result)
+                # A tool's own "error: ..." comes back with status success: the text is the only sign.
+                ok = (getattr(result, "status", "success") != "error"
+                      and not content.startswith(("error", "The user declined")))
+            else:   # a Command (state update), no text for the model
+                content, ok = "", True
+            turn.emit("tool", id=request.tool_call.get("id"), name=request.tool_call.get("name"),
+                      ok=ok, result=content[:STEP_RESULT_CHARS])
+        return result
 
 
 class HAAgent:
@@ -376,11 +425,16 @@ class HAAgent:
     # ---------- the loop (LangChain create_agent) ----------
     async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
                    speaker: str | None = None, think: bool | None = None,
-                   mode: str | None = None) -> Reply:
+                   mode: str | None = None, on_step: StepFn | None = None) -> Reply:
         """Answer one message. `confirm(summary)` is awaited before risky actions.
 
         think: True/False forces thinking for this one message; None uses the conversation's toggle.
         mode:  forces a mode for this one message; None uses the conversation's mode.
+        on_step: called (not awaited) with a dict per step while the model works, all before
+                 this returns or raises: {"type": "model", "thinking", "calls": [{"id", "name",
+                 "args"}]}, {"type": "tool", "id", "name", "ok", "result"} and {"type": "note",
+                 "text"}. It must return at once; if it raises, the error is logged and ignored.
+                 Fast-path and learned answers use no model and send nothing.
         """
         if self.catalog is None:
             await self.start()
@@ -391,10 +445,10 @@ class HAAgent:
             raise ValueError(f"unknown mode '{mode}'")
         lock = self._locks.setdefault(conversation_id, asyncio.Lock())
         async with lock:
-            return await self._chat(conversation_id, text, confirm, speaker, think, mode)
+            return await self._chat(conversation_id, text, confirm, speaker, think, mode, on_step)
 
     async def _chat(self, cid: str, text: str, confirm: ConfirmFn, speaker: str | None,
-                    think: bool, mode_name: str) -> Reply:
+                    think: bool, mode_name: str, on_step: StepFn | None = None) -> Reply:
         t0 = asyncio.get_running_loop().time()
         user = f"{speaker}: {text}" if speaker else text
         # The clock goes at the very end of the newest message, so the system prompt and history
@@ -402,7 +456,7 @@ class HAAgent:
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
         history = self._history_for(cid)
         reply = Reply(text="", thought=think)
-        turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=cid)
+        turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=cid, on_step=on_step)
 
         if mode_name == "general":
             try:
@@ -433,14 +487,17 @@ class HAAgent:
                 if turn.switch_to:      # handoff: answer the same message in the specialist mode
                     mode_name, reply.routed_by, turn.switch_to = turn.switch_to, "model", None
                     messages = start
+                    turn.emit("note", text=f"Switched to {mode_name} mode.")
                 else:                   # invalid mode: let general see the error and carry on
                     messages = result["messages"]
+                    turn.emit("note", text="It asked for a mode that doesn't exist, so it carried on here.")
             elif isinstance(last, AIMessage) and last.invalid_tool_calls and not _text(last):
                 # Only unparseable tool calls: LangChain stops there with no answer. Say so once.
                 names = ", ".join(c.get("name") or "?" for c in last.invalid_tool_calls)
                 messages = result["messages"] + [HumanMessage(
                     f"[Your call to {names} had arguments that weren't a JSON object. "
                     "Fix the call, or answer without it.]")]
+                turn.emit("note", text="A tool call had unreadable arguments, so it was asked to fix it.")
             elif (isinstance(last, AIMessage) and not last.tool_calls and not nudged
                   and "<tool_call>" in _text(last)):
                 # A call written as text, usually to a tool that doesn't exist (an HA action name
@@ -451,6 +508,7 @@ class HAAgent:
                 messages = result["messages"] + [HumanMessage(
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
+                turn.emit("note", text="A tool call was written as text, so nothing ran; asked again.")
             elif (mode_name == "general" and not timer_checked and not turn.timer_calls
                   and asked_about_timers(text) and claims_timer_action(_text(last))):
                 # "Pasta timer cancelled" with no timer tool run: nothing changed. Send it back once.
@@ -459,6 +517,7 @@ class HAAgent:
                     "[You said a timer was set, cancelled or running, but no timer tool ran, so "
                     "nothing changed. Call set_timer, list_timers or cancel_timer now, or tell the "
                     "user it wasn't done.]")]
+                turn.emit("note", text="It claimed a timer change without using a timer tool; sent back.")
             elif (mode_name == "general" and not device_checked and not turn.device_calls
                   and asked_about_devices(text, self.home.device_words())
                   and claims_device_action(_text(last))):
@@ -468,6 +527,7 @@ class HAAgent:
                 messages = result["messages"] + [HumanMessage(
                     "[You said a device changed, but no device tool ran, so nothing changed. Call "
                     "use now (status first if you need to check), or tell the user it wasn't done.]")]
+                turn.emit("note", text="It claimed a device change without using a device tool; sent back.")
             else:
                 break
 
@@ -625,6 +685,8 @@ class HAAgent:
                 system_prompt=mode.system,
                 context_schema=Turn,
                 middleware=[
+                    # Outermost: reports what the model returned and what each tool told it.
+                    _Steps(),
                     # Past the limit, tool calls are refused with a message and the model answers
                     # from what it has (instead of a blind "Done.").
                     ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
