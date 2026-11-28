@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 import helpers
-from helpers import calls, say, tool
+from helpers import calls, discover, say, tool
 
 from ha_agent import fast
 
@@ -113,6 +113,7 @@ class FastReplies(unittest.IsolatedAsyncioTestCase):
 
     async def test_follow_up_after_a_model_action_is_fast(self):
         agent, fake, model = await make_agent(
+            discover("use", action="homeassistant.turn_off"),
             calls(tool("use", action="homeassistant.turn_off", target="bed fan")), say("Off."),
             data_dir=self._tmp.name)
         await agent.chat("c", "kill the fan by the bed")
@@ -174,7 +175,7 @@ class FastReplies(unittest.IsolatedAsyncioTestCase):
 
 
 def kill(target="bed fan"):
-    return [calls(tool("use", action="homeassistant.turn_off", target=target)), say("Off.")]
+    return [discover("use", action="homeassistant.turn_off"), calls(tool("use", action="homeassistant.turn_off", target=target)), say("Off.")]
 
 
 class Learning(unittest.IsolatedAsyncioTestCase):
@@ -191,12 +192,12 @@ class Learning(unittest.IsolatedAsyncioTestCase):
                                             "count": 1, "promoted": False, "seen": agent.learned()[0]["seen"]}])
         await agent.chat("b", "kill the bed fan")
         self.assertTrue(agent.learned()[0]["promoted"])
-        self.assertEqual(len(model.requests), 4)
+        self.assertEqual(len(model.requests), 6)
         # Third time: no model, and it fits other devices too.
         r = await agent.chat("c", "kill the strip light")
         self.assertEqual((r.routed_by, r.text), ("learned", "Done, Strip Light is off."))
         self.assertEqual(fake.calls[-1], ("homeassistant.turn_off", ["light.strip_light"], {}))
-        self.assertEqual(len(model.requests), 4)
+        self.assertEqual(len(model.requests), 6)
         await agent.close()
         # Saved: a new agent on the same folder knows it.
         again, fake2, model2 = await make_agent(data_dir=self._tmp.name)
@@ -206,7 +207,8 @@ class Learning(unittest.IsolatedAsyncioTestCase):
         await again.close()
 
     async def test_numbers_in_the_message_become_a_slot(self):
-        crank = lambda n: [calls(tool("use", action="fan.set_percentage", target="air purifier",
+        crank = lambda n: [discover("use", action="fan.set_percentage"),
+                 calls(tool("use", action="fan.set_percentage", target="air purifier",
                                       options={"percentage": n})), say("Set.")]
         agent, fake, model = await make_agent(*crank(70), *crank(30), data_dir=self._tmp.name)
         await agent.chat("a", "crank the air purifier up to 70")
@@ -219,7 +221,8 @@ class Learning(unittest.IsolatedAsyncioTestCase):
         await agent.close()
 
     async def test_disagreeing_runs_start_the_count_again(self):
-        toggle = [calls(tool("use", action="homeassistant.toggle", target="bed fan")), say("Toggled.")]
+        toggle = [discover("use", action="homeassistant.toggle"),
+                 calls(tool("use", action="homeassistant.toggle", target="bed fan")), say("Toggled.")]
         agent, fake, model = await make_agent(*kill(), *toggle, data_dir=self._tmp.name)
         await agent.chat("a", "kill the bed fan")
         await agent.chat("b", "kill the bed fan")
@@ -227,11 +230,15 @@ class Learning(unittest.IsolatedAsyncioTestCase):
         await agent.close()
 
     async def test_what_must_not_be_learned(self):
-        quieter = [calls(tool("use", action="fan.set_percentage", target="air purifier",
+        quieter = [discover("use", action="fan.set_percentage"),
+                 calls(tool("use", action="fan.set_percentage", target="air purifier",
                               options={"percentage": 20})), say("Quieter.")]
-        restart = [calls(tool("use", action="homeassistant.restart")), say("Not done.")]
-        unlock = [calls(tool("use", action="lock.unlock", target="front door")), say("Unlocked.")]
-        two = [calls(tool("use", action="homeassistant.turn_off", target="bed fan"),
+        restart = [discover("use", action="homeassistant.restart"),
+                 calls(tool("use", action="homeassistant.restart")), say("Not done.")]
+        unlock = [discover("use", action="lock.unlock"),
+                 calls(tool("use", action="lock.unlock", target="front door")), say("Unlocked.")]
+        two = [discover("use", action="homeassistant.turn_off"),
+                 calls(tool("use", action="homeassistant.turn_off", target="bed fan"),
                      tool("use", action="homeassistant.turn_off", target="strip light")), say("Both off.")]
         agent, fake, model = await make_agent(*quieter, *kill(), *restart, *unlock, *two,
                                               data_dir=self._tmp.name)

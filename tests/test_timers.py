@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from helpers import calls, make_agent, say, tool
+from helpers import calls, discover, make_agent, say, tool
 
 from ha_agent.timers import Timers, parse_duration
 
@@ -192,15 +192,14 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as d:
             agent, _, model = await make_agent(
-                calls(tool("set_timer", duration="1 s", label="tea")), say("Timer set."),
+                discover("set_timer"), calls(tool("set_timer", duration="1 s", label="tea")), say("Timer set."),
                 data_dir=d, on_timer=on_timer)
             reply = await agent.chat("discord:42", "set a timer for tea", speaker="Thea", mode="general")
             self.assertEqual(reply.text, "Timer set.")
             # Timers aren't core: set_timer is only a catalog line, called directly, which loads its group.
             self.assertNotIn("set_timer", model.requests[0][1].tools)
             self.assertIn("set_timer", model.requests[1][1].tools)
-            self.assertIn("timers", agent.loaded_groups("discord:42"))
-            self.assertIn("timer 1 (tea) set", model.requests[1][0][-1]["content"])
+            self.assertIn("timer 1 (tea) set", model.requests[2][0][-1]["content"])
             await asyncio.sleep(1.3)
             await agent.close()
         self.assertEqual(alerts, [("discord:42", "⏰ Timer done: tea (Thea)")])
@@ -213,14 +212,15 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as d:
             agent, _, model = await make_agent(
-                calls(tool("set_timer", duration="10 min", label="pasta")), say("Set."),
-                calls(tool("list_timers")), say("10 minutes left."),
-                calls(tool("cancel_timer", which="pasta")), say("Cancelled."),
+                discover("set_timer"), calls(tool("set_timer", duration="10 min", label="pasta")), say("Set."),
+                discover("list_timers"), calls(tool("list_timers")), say("10 minutes left."),
+                discover("cancel_timer"), calls(tool("cancel_timer", which="pasta")), say("Cancelled."),
                 data_dir=d, on_timer=on_timer)
             for q in ("pasta timer 10 min", "how long left?", "cancel the pasta"):
                 await agent.chat("c", q, mode="general")
             await agent.close()
-        tool_results = [r[0][-1]["content"] for r in model.requests if r[0][-1]["role"] == "tool"]
+        tool_results = [messages[-1]["content"] for messages, _ in model.requests
+                        if messages[-1].get("name") in ("set_timer", "list_timers", "cancel_timer")]
         self.assertIn("timer 1 (pasta)", tool_results[1])
         self.assertIn("left", tool_results[1])
         self.assertEqual(tool_results[2], "cancelled timer 1 (pasta)")
@@ -232,15 +232,15 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as d:
             agent, _, model = await make_agent(
-                calls(tool("set_timer", duration="10 min", label="pasta")), say("Set."),
+                discover("set_timer"), calls(tool("set_timer", duration="10 min", label="pasta")), say("Set."),
                 say("Pasta timer cancelled."),                          # made up
-                calls(tool("cancel_timer", which="pasta")), say("Cancelled for real."),
+                discover("cancel_timer"), calls(tool("cancel_timer", which="pasta")), say("Cancelled for real."),
                 data_dir=d, on_timer=on_timer)
             await agent.chat("c", "pasta timer 10 min", mode="general")
             reply = await agent.chat("c", "cancel the pasta timer", mode="general")
             self.assertEqual(reply.text, "Cancelled for real.")
             self.assertEqual(agent.timers.list("c"), "no timers running")
-            self.assertIn("no timer tool ran", model.requests[3][0][-1]["content"])
+            self.assertIn("no timer tool ran", model.requests[4][0][-1]["content"])
             await agent.close()
 
     async def test_a_listed_timer_is_not_mistaken_for_a_made_up_claim(self):
@@ -249,19 +249,19 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as d:
             agent, _, model = await make_agent(
-                calls(tool("list_timers")), say("Your pasta timer is still running."),
+                discover("list_timers"), calls(tool("list_timers")), say("Your pasta timer is still running."),
                 data_dir=d, on_timer=on_timer)
             await agent.chat("c", "any timers?", mode="general")
             await agent.close()
-        self.assertEqual(len(model.requests), 2)       # no extra nudge round
+        self.assertEqual(len(model.requests), 3)       # discovery, tool, answer
 
     async def test_without_on_timer_the_model_is_told_it_cannot(self):
         with tempfile.TemporaryDirectory() as d:
             agent, _, model = await make_agent(
-                calls(tool("set_timer", duration="5 min")), say("I can't set timers here."), data_dir=d)
+                discover("set_timer"), calls(tool("set_timer", duration="5 min")), say("I can't set timers here."), data_dir=d)
             await agent.chat("c", "5 minute timer", mode="general")
             await agent.close()
-        self.assertIn("aren't available", model.requests[1][0][-1]["content"])
+        self.assertIn("aren't available", model.requests[2][0][-1]["content"])
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web as aweb
 
-from helpers import calls, make_agent, say, tool
+from helpers import calls, discover, make_agent, say, tool
 from test_http import LocalServer
 
 from ha_agent import memory
@@ -207,29 +207,26 @@ class Wiring(TempDir):
         return agent, model
 
     async def test_search_docs_offered_only_with_a_folder(self):
-        # Memory isn't a core group: its tools are a catalog line until loaded.
+        # Indexed document search is discoverable only when configured.
         for docs in (False, True):
             with self.subTest(docs=docs):
-                agent, model = await self.agent(calls(tool("load_tools", groups="memory")), say("hi"),
-                                                docs=docs)
-                await agent.chat("c", "hello there", mode="general")
-                catalog = model.requests[0][0][0]["content"]
-                self.assertIn("search_notes(query)", catalog)
-                self.assertEqual("search_docs" in catalog, docs)
+                agent, model = await self.agent(discover("search_notes"), discover("search_docs"),
+                                                say("hi"), docs=docs)
+                await agent.chat("c", "hi")
                 self.assertNotIn("search_notes", model.requests[0][1].tools)
                 self.assertIn("search_notes", model.requests[1][1].tools)
-                self.assertEqual("search_docs" in model.requests[1][1].tools, docs)
+                self.assertEqual("search_docs" in model.requests[2][1].tools, docs)
 
     async def test_save_note_records_who_said_it(self):
-        agent, model = await self.agent(calls(tool("save_note", text="Bins go out Thursday")),
+        agent, model = await self.agent(discover("save_note"), calls(tool("save_note", text="Bins go out Thursday")),
                                         say("Saved."))
         reply = await agent.chat("c", "remember bins go out thursday", speaker="Thea", mode="general")
         self.assertEqual(reply.text, "Saved.")
         self.assertEqual(agent.notes.store.entries[0]["by"], "Thea")
-        self.assertIn("saved as note 1", model.requests[1][0][-1]["content"])
+        self.assertIn("saved as note 1", model.requests[2][0][-1]["content"])
 
     async def test_embedding_server_down_reaches_the_model_as_an_error(self):
-        agent, model = await self.agent(calls(tool("search_notes", query="bins")), say("Can't check."))
+        agent, model = await self.agent(discover("search_notes"), calls(tool("search_notes", query="bins")), say("Can't check."))
         await agent.notes.save("Bins go out Thursday")
 
         async def down(texts, kind):
@@ -237,11 +234,80 @@ class Wiring(TempDir):
 
         agent.notes.embedder.embed = down
         await agent.chat("c", "when do bins go out", mode="general")
-        self.assertTrue(model.requests[1][0][-1]["content"].startswith("error: the embedding server"))
+        self.assertTrue(model.requests[2][0][-1]["content"].startswith("error: the embedding server"))
 
     async def test_index_documents_without_a_folder_says_how_to_set_one(self):
         agent, _ = await self.agent()
         self.assertIn("HA_AGENT_DOCS_DIR", await agent.index_documents())
+
+
+class DurableMemory(TempDir):
+    async def agent(self, *script, **kwargs):
+        agent, fake, model = await make_agent(*script, data_dir=self.dir, **kwargs)
+        self.addAsyncCleanup(agent.close)
+        agent.notes.embedder = FakeEmbedder()
+        agent.conversations.embedder = agent.notes.embedder
+        return agent, fake, model
+
+    async def test_personal_memories_recall_only_for_the_same_user_in_private(self):
+        first, _, _ = await self.agent(
+            discover("save_note"), calls(tool("save_note", text="Pineapple waffles")), say("Saved."))
+        await first.notes.save("Old global note")
+        await first.chat("discord:dm:1", "remember pineapple waffles", user_id="1", is_dm=True)
+        await first.close()
+        agent, _, model = await self.agent(say("Yes."), say("No."), say("No."))
+        for cid, user, dm in (("discord:dm:1:other", "1", True), ("discord:dm:2", "2", True),
+                              ("discord:shared", "1", False)):
+            await agent.chat(cid, "pineapple waffles", user_id=user, is_dm=dm)
+        prompts = [request[0][-1]["content"] for request in model.requests]
+        self.assertIn('"saved_memories": ["Pineapple waffles"]', prompts[0])
+        self.assertTrue(all("saved_memories" not in prompt for prompt in prompts[1:]))
+        self.assertEqual(agent.notes.list("discord-user:2"), "no notes saved yet")
+        self.assertIn("Old global note", agent.notes.list(None))
+
+    async def test_older_thread_context_survives_restart_and_can_be_reset(self):
+        first, _, _ = await self.agent(say("Pineapple waffles"), say("Good night"), history_turns=1)
+        await first.chat("discord:10", "pineapple waffles", message_id="100")
+        await first.chat("discord:10", "good night", message_id="101")
+        await first.close()
+        agent, _, model = await self.agent(say("Yes."), say("No."), history_turns=1)
+        self.assertTrue(agent.has_history("discord:10"))
+        await agent.chat("discord:10", "pineapple waffles")
+        self.assertIn('"earlier_exchanges": ["User: pineapple waffles', model.requests[0][0][-1]["content"])
+        await agent.chat("discord:11", "pineapple waffles")
+        self.assertNotIn("earlier_exchanges", model.requests[1][0][-1]["content"])
+        duplicate = await agent.chat("discord:10", "good night", message_id="101")
+        self.assertTrue(duplicate.duplicate)
+        agent.forget("discord:10")
+        self.assertFalse(agent.has_history("discord:10"))
+        self.assertEqual(await agent.conversations.recall("discord:10", "pineapple waffles"), [])
+        self.assertTrue((await agent.chat("discord:10", "good night", message_id="101")).duplicate)
+
+    async def test_correction_and_deletion_are_scoped(self):
+        agent, _, _ = await self.agent()
+        await agent.notes.save("Plum tart", scope="discord-user:1")
+        self.assertIn("error", await agent.notes.edit(1, "Kiwi tart", "discord-user:2"))
+        self.assertIn("updated", await agent.notes.edit(1, "Kiwi tart", "discord-user:1"))
+        self.assertIn("Kiwi tart", await agent.notes.search("kiwi tart", scope="discord-user:1"))
+        self.assertIn("error", await agent.notes.delete(1, scope="discord-user:2"))
+        self.assertIn("deleted", await agent.notes.delete(1, scope="discord-user:1"))
+        self.assertEqual(agent.notes.list("discord-user:1"), "no notes saved yet")
+
+    async def test_discord_document_rag_requires_a_folder_grant(self):
+        docs = self.dir / "manuals"
+        docs.mkdir()
+        (docs / "washer.txt").write_text("washer instructions", encoding="utf-8")
+        grants = self.dir / "grants.json"
+        grants.write_text(json.dumps({
+            "manuals": {"path": str(docs), "access": "read", "discord_user_ids": ["1"]},
+        }), encoding="utf-8")
+        agent, _, model = await self.agent(
+            discover("search_docs"), say("Unavailable."), discover("search_docs"), say("Available."),
+            docs_dir=docs, folder_grants=grants)
+        await agent.chat("discord:dm:2", "find my user manual", is_dm=True, user_id="2")
+        await agent.chat("discord:dm:1", "find my user manual", is_dm=True, user_id="1")
+        self.assertNotIn("search_docs", model.requests[1][1].tools)
+        self.assertIn("search_docs", model.requests[3][1].tools)
 
 
 if __name__ == "__main__":

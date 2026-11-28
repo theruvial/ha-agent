@@ -166,12 +166,11 @@ async def main():
         print(f"       reply={r.text[:120]!r}")
     print(f"\n{rpass}/{len(routing)} routed correctly\n")
 
-    # Tool loading: (message, group that must end up loaded, tool that must have run).
-    # Each in a fresh conversation, which starts with only the home tools bound.
+    # Discovery: (message, search that must run, tool that must run).
     loading = [
-        ("set a timer for 10 minutes for the pasta", "timers", "set_timer"),
-        ("how many days from 2026-01-01 to 2026-03-01?", "math", "days_between"),
-        ("what's 17.5% of 2340?", "math", "calc"),
+        ("set a timer for 10 minutes for the pasta", "search_assistant", "set_timer"),
+        ("how many days from 2026-01-01 to 2026-03-01?", "search_assistant", "days_between"),
+        ("what's 17.5% of 2340?", "search_assistant", "calc"),
     ]
     ran = []
 
@@ -184,19 +183,18 @@ async def main():
 
     for name, t in agent._tools.items():
         t.coroutine = recorded(name, t.coroutine)
-    # This part checks that the model loads tool groups; the fast path would answer first.
+    # The fast path would answer these first.
     agent.fast_path = False
     lpass = 0
-    for i, (prompt, group, tool) in enumerate(loading):
+    for i, (prompt, search, tool) in enumerate(loading):
         ran.clear()
         r = await agent.chat(f"load{i}", prompt)
-        loaded = agent.loaded_groups(f"load{i}")
-        ok = group in loaded and tool in ran
+        ok = search in ran and tool in ran and ran.index(search) < ran.index(tool)
         lpass += ok
         print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} ({r.seconds:.1f}s, {r.tool_calls} tools) "
-              f"loaded={sorted(loaded)} ran={ran}")
+              f"ran={ran}")
         print(f"       reply={r.text[:120]!r}")
-    print(f"\n{lpass}/{len(loading)} loaded and used the right tool")
+    print(f"\n{lpass}/{len(loading)} discovered and used the right tool")
     await agent.close()
 
 
