@@ -5,9 +5,8 @@ Each turn starts with focused tool searches. A tool is callable after discovery.
 The model server is Strata (OpenAI-compatible, the default) or Ollama: a URL ending in /v1 is
 spoken to as OpenAI, anything else as Ollama.
 
-LangChain runs the tool loop, validates tool arguments and enforces the tool-call limit. What
-stays here is house-specific: device lookup, confirming risky actions, not repeating an action,
-and waiting for a device to report its new state.
+LangChain runs the tool loop and validates tool arguments. Home Assistant handling includes
+device lookup, confirmation, duplicate action checks, and waiting for new device state.
 """
 from __future__ import annotations
 
@@ -282,7 +281,7 @@ class _Steps(AgentMiddleware):
 
     Outermost middleware, so it sees what the model really returned and what the model is told
     back. It changes nothing: requests and responses pass through untouched. A call that
-    ToolCallLimitMiddleware refuses never reaches the tool wrapper, so it gets no `tool` event
+    configured tool-call limit refuses never reaches the tool wrapper, so it gets no `tool` event
     (it shows up only in the `model` event's calls).
     """
 
@@ -317,7 +316,7 @@ class _Steps(AgentMiddleware):
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
-                 history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500,
+                 history_turns: int = 6, max_tool_calls: int | None = None, max_conversations: int = 500,
                  llm_url: str | None = None, embed_url: str | None = None,
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
                  docs_dir: str | os.PathLike | None = None,
@@ -783,21 +782,19 @@ class HAAgent:
         key = (mode_name, think)
         if key not in self._agents:
             mode = MODES[mode_name]
+            middleware: list[AgentMiddleware] = [_Steps()]
+            if self.max_tool_calls is not None:
+                middleware.extend([
+                    ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
+                    ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
+                ])
+            middleware.append(_ToolDiscovery(self, mode))
             self._agents[key] = create_agent(
                 self._make_model(mode, think),
                 tools=[self._tools[n] for n in self._mode_tools(mode)],
                 system_prompt=mode.system,
                 context_schema=Turn,
-                middleware=[
-                    # Outermost: reports what the model returned and what each tool told it.
-                    _Steps(),
-                    # Past the limit, tool calls are refused with a message and the model answers
-                    # from what it has (instead of a blind "Done.").
-                    ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
-                    # Backstop for a model that keeps asking for refused tools.
-                    ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
-                    _ToolDiscovery(self, mode),
-                ],
+                middleware=middleware,
             )
         return self._agents[key]
 

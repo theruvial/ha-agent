@@ -208,6 +208,15 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         await agent.chat("c", "toggle it twice", mode="home")
         self.assertEqual(len(fake.calls), 2)
 
+    async def test_default_allows_more_than_the_former_tool_and_model_call_limits(self):
+        status = calls(tool("status", target="Strip Light"))
+        agent, _, model = await make_agent(discover("status"), *[status] * 12, say("Checked."))
+        self.addAsyncCleanup(agent.close)
+        reply = await agent.chat("c", "check my strip light", mode="home")
+        self.assertEqual(reply.text, "Checked.")
+        self.assertEqual(reply.tool_calls, 13)
+        self.assertEqual(len(model.requests), 14)
+
     async def test_tool_limit_ends_with_a_real_answer_not_done(self):
         looping = calls(tool("status", target="Strip Light"))
         agent, _, ollama = await make_agent(discover("status"), looping, looping, looping, say("Strip Light is off."),

@@ -148,7 +148,8 @@ order, all before `chat()` returns or raises:
 
 - `fn` is called, not awaited, on the event loop: buffer and return at once; post to Discord from your own task.
 - If `fn` raises, the agent logs it and carries on. With or without `on_step`, the model gets the same requests.
-- A call in `model.calls` with no `tool` event never ran (the tool-call limit refused it).
+- A call in `model.calls` with no `tool` event never ran. The agent has no default tool-call
+  cap. Hosts can opt in with `HAAgent(max_tool_calls=...)`.
 - `ok` is False for bad arguments, an unknown tool, a declined confirmation and a tool's own `error: ...` result.
 - Fast-path and learned answers use no model and send nothing. Ignore types and keys you don't know;
   more may be added. Check `"on_step" in inspect.signature(agent.chat).parameters` to support older agents.
