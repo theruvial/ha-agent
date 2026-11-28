@@ -60,6 +60,7 @@ GENERIC_OPENERS = {"homeassistant.turn_on", "homeassistant.toggle"}
 SECURITY_DOMAINS = {"lock", "cover", "alarm_control_panel"}
 
 CLIP_CHARS = 800    # longer assistant answers are clipped in history (see _clip)
+CONTEXT_CHARS = 48_000   # history character budget (~4 chars/token ≈ 12k tokens); see _trim_chars
 
 ConfirmFn = Callable[[str], Awaitable[bool]]
 StepFn = Callable[[dict], None]   # chat(on_step=): gets one plain dict per step (see _Steps)
@@ -326,6 +327,7 @@ class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
                  history_turns: int = 6, max_tool_calls: int | None = None, max_conversations: int = 500,
+                 context_chars: int = CONTEXT_CHARS,
                  llm_url: str | None = None, embed_url: str | None = None,
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
                  docs_dir: str | os.PathLike | None = None,
@@ -344,6 +346,7 @@ class HAAgent:
         self.openai_api = self.llm_url.endswith("/v1")
         self.model = model or os.environ.get("HA_AGENT_MODEL", DEFAULT_MODEL)
         self.history_turns = history_turns
+        self.context_chars = context_chars
         self.max_tool_calls = max_tool_calls
         self.max_conversations = max_conversations
         self.settle_seconds = 3.0   # how long to wait for devices to report a new state after an action
@@ -462,8 +465,24 @@ class HAAgent:
 
     def _trim(self, history: list[dict]) -> None:
         # In place: a chat() running on this conversation holds the same list.
+        # Turn count first, then character budget: one long tool-heavy turn can crowd out
+        # several short ones, so `history_turns` alone doesn't bound context size.
         keep = 2 * max(self.history_turns, 0)
         del history[:max(0, len(history) - keep)]
+        self._trim_chars(history)
+
+    def _trim_chars(self, history: list[dict]) -> None:
+        """Drop oldest turns until the history fits CONTEXT_CHARS (~4 chars/token), so a
+        conversation stays inside the model's context window even when a single turn is huge."""
+        budget = max(self.context_chars, 0)
+
+        def size(msgs: list[dict]) -> int:
+            return sum(len(str(m.get("content", ""))) for m in msgs)
+
+        while len(history) > 2 and size(history) > budget:
+            del history[0]
+            if history and history[0]["role"] == "assistant":
+                del history[0]   # keep exchanges paired so the model sees a clean user turn first
 
     def _history_for(self, cid: str) -> list[dict]:
         """The conversation's history list, marked most recently used. With one Discord thread

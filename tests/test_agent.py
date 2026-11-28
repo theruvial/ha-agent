@@ -4,7 +4,7 @@ import unittest
 
 from helpers import calls, discover, make_agent, say, tool
 
-from ha_agent.agent import CLIP_CHARS
+from ha_agent.agent import CLIP_CHARS, CONTEXT_CHARS
 
 
 class HistoryAPI(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +62,23 @@ class HistoryAPI(unittest.IsolatedAsyncioTestCase):
         await agent.chat("c", "one", mode="code")
         await agent.chat("c", "two", mode="code")
         self.assertFalse(agent.has_history("c"))
+
+    async def test_char_budget_drops_oldest_turns_and_keeps_the_newest(self):
+        budget = 400
+        agent, _, _ = await make_agent(history_turns=50, context_chars=budget)
+        turns = []
+        for i in range(8):
+            turns += [("user", f"q{i}"), ("assistant", "y" * 200)]
+        agent.remember("c", turns)
+        hist = agent._history["c"]
+        self.assertLessEqual(sum(len(m["content"]) for m in hist), budget)
+        self.assertEqual([m["role"] for m in hist][::2], ["user"] * (len(hist) // 2 + len(hist) % 2))
+        self.assertEqual([m["content"] for m in hist if m["role"] == "user"][-1], "q7")
+
+    async def test_char_budget_never_drops_the_last_exchange(self):
+        agent, _, _ = await make_agent(history_turns=50, context_chars=10)
+        agent.remember("c", [("user", "u" * 30), ("assistant", "a" * 30)])
+        self.assertEqual(len(agent._history["c"]), 2)
 
     async def test_least_recently_used_conversations_are_dropped_past_the_cap(self):
         agent, _, _ = await make_agent(max_conversations=2)

@@ -110,7 +110,11 @@ for _m in MODES.values():
         "Honor explicit requests to remember, correct, or forget. Skip trivial or temporary details, "
         "guesses, and secrets such as credentials. Use the user's own statements as the source for "
         "proactive memories. Use relevant recalled context naturally and search saved memories or "
-        "past chat if an earlier detail matters and is missing. Report tool results accurately."
+        "past chat if an earlier detail matters and is missing. Report tool results accurately. "
+        "Your context window is 128k tokens. Keep each turn small: work in focused steps, read files "
+        "in ranges rather than whole, and prefer searching to dumping content. If a task would need "
+        "more room than that, split it into several turns and finish one part per turn; the earlier "
+        "work is saved in history and notes, so resume from where you left off instead of redoing it."
         + _CLOCK_NOTE
     )
 
