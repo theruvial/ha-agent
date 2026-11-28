@@ -125,6 +125,7 @@ class Reply:
     files: list[ReplyFile] = field(default_factory=list)
     attachment_errors: list[str] = field(default_factory=list)
     duplicate: bool = False
+    stopped: bool = False
 
 
 async def _deny(_: str) -> bool:
@@ -172,6 +173,14 @@ class Turn:
             self.on_step({"type": kind, **data})
         except Exception:
             log.exception("on_step failed")
+
+
+@dataclass
+class _ActiveTurn:
+    task: asyncio.Task[Reply]
+    user_id: str | None
+    stopping: bool = False
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 async def _ready(value: str) -> str:
@@ -341,6 +350,7 @@ class HAAgent:
         self.settle_poll = 0.3
         self._history: dict[str, list[dict]] = {}   # oldest-used first (see _history_for)
         self._locks: dict[str, asyncio.Lock] = {}
+        self._active_turns: dict[str, _ActiveTurn] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
         self._http: aiohttp.ClientSession | None = None
@@ -498,6 +508,16 @@ class HAAgent:
         return name
 
     # ---------- the loop (LangChain create_agent) ----------
+    async def stop(self, conversation_id: str, *, user_id: str | None = None) -> bool:
+        """Cancel this requester's active turn and wait for its chat lock to be released."""
+        active = self._active_turns.get(conversation_id)
+        if active is None or active.user_id != user_id or active.stopping or active.task.done():
+            return False
+        active.stopping = True
+        active.task.cancel()
+        await active.finished.wait()
+        return True
+
     async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
                    speaker: str | None = None, think: bool | None = None,
                    mode: str | None = None, on_step: StepFn | None = None, *,
@@ -516,6 +536,7 @@ class HAAgent:
         user_id, message_id, is_dm: verified host metadata for memory, deduplication and file grants.
         attachments: uploads already read by the host, available only for this turn.
         approve_folder, ask_user: optional host interactions for folder approval and yes/no questions.
+        A turn cancelled by stop() returns a reply with stopped=True.
         """
         if self.catalog is None:
             await self.start()
@@ -530,12 +551,28 @@ class HAAgent:
                 return Reply(text="", mode=mode, duplicate=True)
             reply = Reply(text="", thought=think)
             turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=conversation_id,
-                        on_step=on_step, user_id=user_id, is_dm=is_dm, attachments=tuple(attachments[:MAX_ATTACHMENTS]),
-                        approve_folder=approve_folder, ask_user=ask_user, folder_text=[text])
+                        on_step=on_step, user_id=user_id, is_dm=is_dm, mode_name=mode,
+                        attachments=tuple(attachments[:MAX_ATTACHMENTS]), approve_folder=approve_folder,
+                        ask_user=ask_user, folder_text=[text])
             upload_context = ""
             if attachments:
                 upload_context, reply.attachment_errors = attachment_context(attachments)
-            reply = await self._chat(conversation_id, text, think, mode, turn, upload_context)
+            started = asyncio.get_running_loop().time()
+            worker = asyncio.create_task(self._chat(conversation_id, text, think, mode, turn, upload_context))
+            active = _ActiveTurn(worker, user_id)
+            self._active_turns[conversation_id] = active
+            try:
+                reply = await worker
+            except asyncio.CancelledError:
+                if not active.stopping or asyncio.current_task().cancelling():
+                    raise
+                reply.stopped = True
+                reply.mode = turn.mode_name
+                reply.seconds = asyncio.get_running_loop().time() - started
+                return reply
+            finally:
+                self._active_turns.pop(conversation_id)
+                active.finished.set()
             history_user = f"{speaker}: {text}" if speaker else text
             archive = not attachments and not turn.memory_management and bool(text.strip())
             try:
