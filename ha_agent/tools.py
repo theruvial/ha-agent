@@ -90,8 +90,8 @@ class CalcArgs(BaseModel):
 
 
 class NoteArgs(BaseModel):
-    text: str = Field(description="The fact to keep, written so it makes sense on its own later, "
-                                  "e.g. 'The spare house key is under the blue flowerpot'")
+    text: str = Field(description="A durable fact, decision, or preference the user shared, phrased on its own")
+    preference: bool = Field(False, description="Mark a standing preference useful across conversations or tasks")
 
 
 class NoteSearchArgs(BaseModel):
@@ -138,7 +138,7 @@ class FileSearchArgs(ListFilesArgs):
 
 
 class FilePathArgs(BaseModel):
-    path: str = Field(description="Workspace file path or an authorized folder alias followed by a path")
+    path: str = Field(description="Workspace path, authorized folder alias and relative path, or an authorized absolute path")
 
 
 class ReadFileArgs(FilePathArgs):
@@ -191,7 +191,8 @@ SPECS: dict[str, tuple[str, type[BaseModel]]] = {
     "convert": ("Convert units: length, weight, volume, cooking measures, area, speed, temperature, "
                 "data size, time. Not currency.", ConvertArgs),
     "calc": ("Calculate a math expression exactly, e.g. '17.5 * 12 / 100' or 'sqrt(2) ^ 3'.", CalcArgs),
-    "save_note": ("Save a fact the user wants remembered, for any later conversation.", NoteArgs),
+    "save_note": ("Remember an important user-shared fact, decision, or standing preference in the current memory scope.",
+                  NoteArgs),
     "search_notes": ("Search saved notes by meaning. Returns matching notes with their numbers.",
                      NoteSearchArgs),
     "delete_note": ("Delete a saved note by its number (from search_notes).", NoteIdArgs),
@@ -237,7 +238,7 @@ _TERMS = {
     "date_add": "date add subtract weeks months years calendar",
     "time_in": "time timezone zones convert clock",
     "convert": "units convert measurement weight volume temperature distance",
-    "save_note": "remember save note memory fact preference",
+    "save_note": "remember save note memory fact preference important decision durable",
     "search_notes": "search recall find saved facts notes preference memory",
     "list_notes": "list show all saved memories notes remember about me",
     "edit_note": "correct edit update replace memory note",

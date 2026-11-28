@@ -129,6 +129,55 @@ class FileWorkspace:
     def _grant(self, alias: str) -> _Grant:
         return self.grants[alias] if alias in self.grants else self._approved[alias]
 
+    def folder_context(self, cid: str, user_id: str | None, is_dm: bool) -> list[dict[str, str]]:
+        folders = []
+        for alias in self.aliases(cid, user_id, is_dm):
+            grant = self._grant(alias)
+            folders.append({"alias": f"{alias}:", "path": str(grant.path), "access": grant.access})
+        return folders
+
+    def _match_folder(self, path: Path, aliases: list[str], *, write: bool) -> tuple[str, Path] | None:
+        if not aliases or ".." in path.parts:
+            return None
+        paths = (path,)
+        if os.name == "nt" and any("~" in part for part in path.parts):
+            # Windows can supply an 8.3 spelling of an approved directory.
+            try:
+                direct = self._path(Path(path.anchor), Path(*path.parts[1:]).as_posix(), directory=True)
+                paths = (path, direct.resolve())
+            except (OSError, ValueError):
+                return None
+        matches = []
+        for alias in aliases:
+            grant = self._grant(alias)
+            if write and grant.access != "read_write":
+                continue
+            if not is_direct_directory(grant.path):
+                continue
+            bases = (grant.path, grant.path.resolve())
+            for candidate in paths:
+                base = next((base for base in bases if candidate.is_relative_to(base)), None)
+                if base is not None:
+                    matches.append((alias, candidate.relative_to(base), len(base.parts)))
+                    break
+        if matches:
+            alias, relative, _ = max(matches, key=lambda match: match[2])
+            return alias, relative
+        return None
+
+    def existing_access(self, path: Path, access: str, cid: str, user_id: str | None, is_dm: bool) -> str | None:
+        with self._lock:
+            match = self._match_folder(path, self.aliases(cid, user_id, is_dm), write=access == "read_write")
+            if match:
+                alias, relative = match
+                try:
+                    folder = self._path(self._grant(alias).path, relative.as_posix(), directory=True)
+                    if is_direct_directory(folder) and not self.is_private(folder):
+                        return f"{alias}:" + (relative.as_posix() if relative.parts else "")
+                except (OSError, ValueError):
+                    pass
+        return None
+
     def allows_index(self, folder: Path, conversation_id: str, user_id: str | None, is_dm: bool) -> bool:
         folder = folder.expanduser().absolute()
         if not is_direct_directory(folder):
@@ -148,9 +197,17 @@ class FileWorkspace:
                 aliases = self.aliases(conversation_id, user_id, is_dm)
 
                 def locate(name, *, write=False, directory=False):
-                    alias, colon, relative = name.partition(":")
-                    if not colon:
-                        return self._path(root, name, directory=directory)
+                    absolute = Path(name)
+                    if absolute.is_absolute():
+                        match = self._match_folder(absolute, aliases, write=write)
+                        if not match:
+                            raise ValueError("path is outside folders authorized for this operation")
+                        alias, suffix = match
+                        relative = suffix.as_posix()
+                    else:
+                        alias, colon, relative = name.partition(":")
+                        if not colon:
+                            return self._path(root, name, directory=directory)
                     if alias not in aliases:
                         raise ValueError("folder alias is unavailable in this conversation")
                     grant = self._grant(alias)
@@ -165,14 +222,15 @@ class FileWorkspace:
                     return candidate
 
                 name, *arguments = args
+                external = ":" in name or Path(name).is_absolute()
                 if operation == "list_files":
                     folder = locate(name, directory=True)
-                    listing = self.list_files(folder, granted=":" in name)
+                    listing = self.list_files(folder, granted=external)
                     if name == "." and aliases:
                         listing += "\nAuthorized folders: " + ", ".join(a + ":" for a in aliases)
                     return listing
                 if operation in ("find_files", "search_file_contents"):
-                    return self.search(locate(name, directory=True), *arguments, granted=":" in name,
+                    return self.search(locate(name, directory=True), *arguments, granted=external,
                                        contents=operation == "search_file_contents")
                 if operation in ("read_file", "copy_file") and name.startswith("attachment:"):
                     index = name.removeprefix("attachment:")
@@ -201,7 +259,7 @@ class FileWorkspace:
                     dest = locate(arguments[0], write=True)
                     return self.move_file(source, dest)
                 if operation == "send_file":
-                    if ":" in name:
+                    if external:
                         raise ValueError("copy the file to the conversation workspace before sending it")
                     source = locate(name)
                     return source.name, self._read(source)

@@ -15,8 +15,9 @@ $env:HA_TOKEN = "<long-lived token from your HA profile → Security>"
 
 ## Memory and document search
 
-The agent saves explicit memories and can automatically recall older exchanges in the
-current conversation after a restart. Notes, conversation history, and the optional
+The agent saves things you ask it to remember and can also save important facts, decisions,
+and standing preferences you mention. It can recall those memories and older exchanges
+after a restart. Notes, conversation history, and the optional
 document index live in `HA_AGENT_DATA_DIR` (default `~/.golurk-agent`). Semantic search
 uses `nomic-embed-text` in local Ollama by default.
 
