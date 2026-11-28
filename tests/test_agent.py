@@ -1,4 +1,5 @@
 """Agent loop, history, confirmation and tool handling, with fake HA and fake Ollama."""
+import asyncio
 import unittest
 
 from helpers import calls, discover, make_agent, say, tool
@@ -133,6 +134,57 @@ class Confirmation(unittest.IsolatedAsyncioTestCase):
 
 
 class ToolLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_only_the_requester_can_stop_the_active_turn(self):
+        agent, _, _ = await make_agent(say("Next turn."))
+        self.addAsyncCleanup(agent.close)
+        running = asyncio.Event()
+        cancelled = asyncio.Event()
+        invoke = agent._invoke
+
+        async def block(*args):
+            running.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        agent._invoke = block
+        pending = asyncio.create_task(
+            agent.chat("discord:1", "first", user_id="alice", message_id="1"))
+        self.addAsyncCleanup(pending.cancel)
+        await asyncio.wait_for(running.wait(), timeout=2)
+        self.assertFalse(await agent.stop("discord:1", user_id="bob"))
+        self.assertFalse(await agent.stop("discord:2", user_id="alice"))
+        self.assertTrue(await asyncio.wait_for(agent.stop("discord:1", user_id="alice"), timeout=2))
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue((await pending).stopped)
+        self.assertFalse(agent.has_history("discord:1"))
+        self.assertFalse(await agent.stop("discord:1", user_id="alice"))
+
+        agent._invoke = invoke
+        self.assertTrue((await agent.chat("discord:1", "first", user_id="alice", message_id="1")).duplicate)
+        reply = await agent.chat("discord:1", "next", user_id="alice", message_id="2")
+        self.assertEqual(reply.text, "Next turn.")
+
+    async def test_stopping_a_pending_confirmation_prevents_the_action(self):
+        search = discover("use", action="lock.unlock")
+        unlock = calls(tool("use", action="lock.unlock", target="Front Door"))
+        agent, fake, _ = await make_agent(search, unlock)
+        self.addAsyncCleanup(agent.close)
+        offered = asyncio.Event()
+
+        async def confirm(_):
+            offered.set()
+            await asyncio.Future()
+
+        pending = asyncio.create_task(agent.chat("discord:1", "unlock my door", confirm=confirm,
+                                                 user_id="alice"))
+        self.addAsyncCleanup(pending.cancel)
+        await asyncio.wait_for(offered.wait(), timeout=2)
+        self.assertTrue(await asyncio.wait_for(agent.stop("discord:1", user_id="alice"), timeout=2))
+        self.assertTrue((await pending).stopped)
+        self.assertEqual(fake.calls, [])
+
     async def test_action_that_ran_is_reported_done_even_if_refresh_fails(self):
         agent, fake, ollama = await make_agent(
             discover("use", action="homeassistant.turn_off"),
@@ -207,6 +259,15 @@ class ToolLoop(unittest.IsolatedAsyncioTestCase):
         agent, fake, _ = await make_agent(discover("use", action="homeassistant.toggle"), calls(toggle), calls(toggle), say("ok"))
         await agent.chat("c", "toggle it twice", mode="home")
         self.assertEqual(len(fake.calls), 2)
+
+    async def test_default_allows_more_than_the_former_tool_and_model_call_limits(self):
+        status = calls(tool("status", target="Strip Light"))
+        agent, _, model = await make_agent(discover("status"), *[status] * 12, say("Checked."))
+        self.addAsyncCleanup(agent.close)
+        reply = await agent.chat("c", "check my strip light", mode="home")
+        self.assertEqual(reply.text, "Checked.")
+        self.assertEqual(reply.tool_calls, 13)
+        self.assertEqual(len(model.requests), 14)
 
     async def test_tool_limit_ends_with_a_real_answer_not_done(self):
         looping = calls(tool("status", target="Strip Light"))

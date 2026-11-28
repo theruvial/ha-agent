@@ -5,9 +5,8 @@ Each turn starts with focused tool searches. A tool is callable after discovery.
 The model server is Strata (OpenAI-compatible, the default) or Ollama: a URL ending in /v1 is
 spoken to as OpenAI, anything else as Ollama.
 
-LangChain runs the tool loop, validates tool arguments and enforces the tool-call limit. What
-stays here is house-specific: device lookup, confirming risky actions, not repeating an action,
-and waiting for a device to report its new state.
+LangChain runs the tool loop and validates tool arguments. Home Assistant handling includes
+device lookup, confirmation, duplicate action checks, and waiting for new device state.
 """
 from __future__ import annotations
 
@@ -126,6 +125,7 @@ class Reply:
     files: list[ReplyFile] = field(default_factory=list)
     attachment_errors: list[str] = field(default_factory=list)
     duplicate: bool = False
+    stopped: bool = False
 
 
 async def _deny(_: str) -> bool:
@@ -173,6 +173,14 @@ class Turn:
             self.on_step({"type": kind, **data})
         except Exception:
             log.exception("on_step failed")
+
+
+@dataclass
+class _ActiveTurn:
+    task: asyncio.Task[Reply]
+    user_id: str | None
+    stopping: bool = False
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 async def _ready(value: str) -> str:
@@ -282,7 +290,7 @@ class _Steps(AgentMiddleware):
 
     Outermost middleware, so it sees what the model really returned and what the model is told
     back. It changes nothing: requests and responses pass through untouched. A call that
-    ToolCallLimitMiddleware refuses never reaches the tool wrapper, so it gets no `tool` event
+    configured tool-call limit refuses never reaches the tool wrapper, so it gets no `tool` event
     (it shows up only in the `model` event's calls).
     """
 
@@ -317,7 +325,7 @@ class _Steps(AgentMiddleware):
 class HAAgent:
     def __init__(self, ha_url: str | None = None, ha_token: str | None = None,
                  ollama_url: str | None = None, model: str | None = None,
-                 history_turns: int = 6, max_tool_calls: int = 8, max_conversations: int = 500,
+                 history_turns: int = 6, max_tool_calls: int | None = None, max_conversations: int = 500,
                  llm_url: str | None = None, embed_url: str | None = None,
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
                  docs_dir: str | os.PathLike | None = None,
@@ -342,6 +350,7 @@ class HAAgent:
         self.settle_poll = 0.3
         self._history: dict[str, list[dict]] = {}   # oldest-used first (see _history_for)
         self._locks: dict[str, asyncio.Lock] = {}
+        self._active_turns: dict[str, _ActiveTurn] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
         self._http: aiohttp.ClientSession | None = None
@@ -499,6 +508,16 @@ class HAAgent:
         return name
 
     # ---------- the loop (LangChain create_agent) ----------
+    async def stop(self, conversation_id: str, *, user_id: str | None = None) -> bool:
+        """Cancel this requester's active turn and wait for its chat lock to be released."""
+        active = self._active_turns.get(conversation_id)
+        if active is None or active.user_id != user_id or active.stopping or active.task.done():
+            return False
+        active.stopping = True
+        active.task.cancel()
+        await active.finished.wait()
+        return True
+
     async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
                    speaker: str | None = None, think: bool | None = None,
                    mode: str | None = None, on_step: StepFn | None = None, *,
@@ -517,6 +536,7 @@ class HAAgent:
         user_id, message_id, is_dm: verified host metadata for memory, deduplication and file grants.
         attachments: uploads already read by the host, available only for this turn.
         approve_folder, ask_user: optional host interactions for folder approval and yes/no questions.
+        A turn cancelled by stop() returns a reply with stopped=True.
         """
         if self.catalog is None:
             await self.start()
@@ -531,12 +551,28 @@ class HAAgent:
                 return Reply(text="", mode=mode, duplicate=True)
             reply = Reply(text="", thought=think)
             turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=conversation_id,
-                        on_step=on_step, user_id=user_id, is_dm=is_dm, attachments=tuple(attachments[:MAX_ATTACHMENTS]),
-                        approve_folder=approve_folder, ask_user=ask_user, folder_text=[text])
+                        on_step=on_step, user_id=user_id, is_dm=is_dm, mode_name=mode,
+                        attachments=tuple(attachments[:MAX_ATTACHMENTS]), approve_folder=approve_folder,
+                        ask_user=ask_user, folder_text=[text])
             upload_context = ""
             if attachments:
                 upload_context, reply.attachment_errors = attachment_context(attachments)
-            reply = await self._chat(conversation_id, text, think, mode, turn, upload_context)
+            started = asyncio.get_running_loop().time()
+            worker = asyncio.create_task(self._chat(conversation_id, text, think, mode, turn, upload_context))
+            active = _ActiveTurn(worker, user_id)
+            self._active_turns[conversation_id] = active
+            try:
+                reply = await worker
+            except asyncio.CancelledError:
+                if not active.stopping or asyncio.current_task().cancelling():
+                    raise
+                reply.stopped = True
+                reply.mode = turn.mode_name
+                reply.seconds = asyncio.get_running_loop().time() - started
+                return reply
+            finally:
+                self._active_turns.pop(conversation_id)
+                active.finished.set()
             history_user = f"{speaker}: {text}" if speaker else text
             archive = not attachments and not turn.memory_management and bool(text.strip())
             try:
@@ -783,21 +819,19 @@ class HAAgent:
         key = (mode_name, think)
         if key not in self._agents:
             mode = MODES[mode_name]
+            middleware: list[AgentMiddleware] = [_Steps()]
+            if self.max_tool_calls is not None:
+                middleware.extend([
+                    ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
+                    ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
+                ])
+            middleware.append(_ToolDiscovery(self, mode))
             self._agents[key] = create_agent(
                 self._make_model(mode, think),
                 tools=[self._tools[n] for n in self._mode_tools(mode)],
                 system_prompt=mode.system,
                 context_schema=Turn,
-                middleware=[
-                    # Outermost: reports what the model returned and what each tool told it.
-                    _Steps(),
-                    # Past the limit, tool calls are refused with a message and the model answers
-                    # from what it has (instead of a blind "Done.").
-                    ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
-                    # Backstop for a model that keeps asking for refused tools.
-                    ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
-                    _ToolDiscovery(self, mode),
-                ],
+                middleware=middleware,
             )
         return self._agents[key]
 
