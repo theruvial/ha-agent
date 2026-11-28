@@ -613,7 +613,9 @@ class HAAgent:
                 return done
 
         recall = await self._recall(turn, text)
-        context = "\n\n".join(part for part in (recall, upload_context) if part)
+        folders = self.files.folder_context(cid, turn.user_id, turn.is_dm)
+        folder_context = "Authorized folders (JSON):\n" + json.dumps(folders, ensure_ascii=False) if folders else ""
+        context = "\n\n".join(part for part in (recall, folder_context, upload_context) if part)
         prompt = f"User request:\n{user}\n\n{context}" if context else user
         start = [_to_lc(m) for m in history] + [HumanMessage(f"{prompt}\n[now: {now}]")]
         messages = start
@@ -904,10 +906,14 @@ class HAAgent:
             bounded(self.conversations.recall(turn.conversation_id, text[:1600],
                                               recent=max(self.history_turns, 0), limit=3)),
         )
-        if not notes and not exchanges:
+        recalled_ids = {entry["id"] for entry in notes}
+        preferences = [entry["text"][:500] for entry in self.notes.preferences(turn.note_scope)
+                       if entry["id"] not in recalled_ids]
+        if not notes and not exchanges and not preferences:
             return ""
         return "Recalled context (JSON):\n" + json.dumps({
             "saved_memories": [entry["text"][:500] for entry in notes],
+            "standing_preferences": preferences,
             "earlier_exchanges": [exchange[:1000] for exchange in exchanges],
         }, ensure_ascii=False)
 
@@ -965,10 +971,11 @@ class HAAgent:
         async def calc(expression: str, runtime: ToolRuntime) -> str:
             return await self._counted(runtime, _ready(web.calc(expression)))
 
-        async def save_note(text: str, runtime: ToolRuntime) -> str:
+        async def save_note(text: str, runtime: ToolRuntime, preference: bool = False) -> str:
             turn = runtime.context
             turn.memory_management = True
-            return await self._counted(runtime, self.notes.save(text, turn.speaker, scope=turn.note_scope))
+            return await self._counted(runtime, self.notes.save(text, turn.speaker, scope=turn.note_scope,
+                                                              preference=preference))
 
         async def search_notes(query: str, runtime: ToolRuntime) -> str:
             turn = runtime.context
@@ -1079,6 +1086,10 @@ class HAAgent:
             pattern = re.compile(quoted if any(char.isspace() for char in path) else f"{quoted}|{bare}",
                                  re.IGNORECASE if os.name == "nt" else 0)
             async with turn.interaction_lock:
+                existing = await asyncio.to_thread(self.files.existing_access, folder, access, turn.conversation_id,
+                                                   turn.user_id, turn.is_dm)
+                if existing:
+                    return f"Already authorized for {access}. Use {existing} with the file tools."
                 if not any(pattern.search(text.replace("\\", "/")) for text in turn.folder_text):
                     return "error: the requester or approver must mention this exact folder path in the conversation"
                 request = FolderGrantRequest(str(folder), access, turn.user_id, turn.conversation_id,

@@ -397,6 +397,8 @@ For example, an owner can make a manuals folder available for searching and read
   everyone who can read it may also see files or excerpts posted there.
 - Users refer to folders by alias, for example `manuals:appliances/washer.md`. The agent
   checks each file operation against the caller's ID, the conversation, and the grant.
+  The agent includes available aliases on later turns and accepts absolute paths inside
+  folders already authorized for the requested operation.
   It rejects paths that leave the authorized folder, blocks linked paths, and keeps its
   private state and grant configuration out of the file tools.
 - The cog uses the same verified user and conversation metadata it passes for memory.
@@ -434,7 +436,8 @@ async def approve_folder(request: FolderGrantRequest) -> FolderGrantDecision:
   `chat()` call. Return it through `text`. Ask leaves the grant pending. The model can
   answer the question or send a revised approval request. The revised request still needs Yes.
 - The agent stores Discord-approved grants in `HA_AGENT_DATA_DIR/folder_access.json`.
-  To revoke one, remove its entry on the host and restart the agent.
+  Keep the same data directory, verified author ID, and conversation ID across turns and
+  restarts. To revoke a grant, remove its entry on the host and restart the agent.
 
 ### Ask a yes-or-no clarification
 
@@ -447,10 +450,11 @@ ordinary chat replies. Use the folder-approval callback for all folder permissio
 
 ### Scope memory by user and conversation
 
-- Explicit requests such as “remember this,” “what do you remember about me?” and “forget that”
+- Requests such as “remember this,” “what do you remember about me?” and “forget that”
   go through the usual chat handler. The agent stores personal memories against the author ID
-  for recall across private chats. In shared channels, only memories explicitly saved for that
-  channel are available. Saved notes created before the upgrade have no verified Discord
+  for recall across private chats. It can also decide to save important facts, decisions, and
+  standing preferences the user shares. Memories saved in a shared conversation stay scoped to it.
+  Saved notes created before the upgrade have no verified Discord
   owner. They stay available in local chat and must be re-saved in the intended Discord
   scope to make them available there.
 - Automatic recall stays within the current conversation, including after a bot restart. The

@@ -136,7 +136,7 @@ class _Store:
 
 
 class Notes:
-    """Things explicitly saved within a personal or conversation scope."""
+    """Durable facts, decisions, and preferences within a personal or conversation scope."""
 
     def __init__(self, path: Path, embedder: Embedder):
         self.embedder = embedder
@@ -146,18 +146,24 @@ class Notes:
     def has_notes(self, scope: str | None) -> bool:
         return any(e.get("scope") == scope for e in self.store.entries)
 
-    async def save(self, text: str, by: str | None = None, scope: str | None = None) -> str:
+    async def save(self, text: str, by: str | None = None, scope: str | None = None, *,
+                   preference: bool = False) -> str:
         text = " ".join((text or "").split())
         if not text:
             return "error: nothing to save"
         async with self._lock:
             for e in self.store.entries:
                 if e.get("scope") == scope and e["text"].lower() == text.lower():
+                    if preference and not e.get("preference"):
+                        e["preference"] = True
+                        self.store.save()
                     return f"already saved as note {e['id']}"
             [vec] = await self.embedder.embed([text], "document")
             nid = max((e["id"] for e in self.store.entries), default=0) + 1
             entry = {"id": nid, "text": text, "saved": datetime.now().strftime("%Y-%m-%d"),
                      "scope": scope, "model": self.embedder.model}
+            if preference:
+                entry["preference"] = True
             if by:
                 entry["by"] = by
             self.store.entries.append({**entry, "vector": vec})
@@ -166,6 +172,9 @@ class Notes:
             self.store.meta["model"] = self.embedder.model
             self.store.save()
         return f"saved as note {nid}"
+
+    def preferences(self, scope: str | None, limit: int = 2) -> list[dict]:
+        return [e for e in reversed(self.store.entries) if e.get("scope") == scope and e.get("preference")][:limit]
 
     def list(self, scope: str | None, contains: str = "") -> str:
         entries = [e for e in self.store.entries

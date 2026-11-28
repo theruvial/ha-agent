@@ -156,6 +156,43 @@ class DiscordInteractions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls_seen), 1)
         self.assertEqual(agent.files.aliases("discord:10", "123", False), [])
 
+    async def test_approved_folder_is_visible_and_usable_on_later_turns_and_after_restart(self):
+        agent, model = await self.setup_agent()
+        folder = self.root / "project"
+        folder.mkdir()
+        model.replies.extend([
+            discover("request_folder_access"), calls(tool("request_folder_access", path=str(folder))),
+            say("Granted."),
+            discover("request_folder_access"), calls(tool("request_folder_access", path=str(folder))),
+            discover("write_file"), calls(tool("write_file", path=str(folder / "later.txt"), content="later")),
+            say("Wrote the file."),
+        ])
+        approvals = []
+
+        async def approve(request):
+            approvals.append(request)
+            return FolderGrantDecision("yes", "900")
+
+        await agent.chat("discord:10", f'Please grant "{folder}"', user_id="123", approve_folder=approve)
+        await agent.chat("discord:10", "Write a file in that folder.", user_id="123", approve_folder=approve)
+        self.assertEqual(len(approvals), 1)
+        self.assertIn('"alias": "project:"', model.requests[3][0][-1]["content"])
+        self.assertIn("Already authorized", model.requests[5][0][-1]["content"])
+        self.assertEqual((folder / "later.txt").read_text(), "later")
+        await agent.close()
+
+        restarted, _, restarted_model = await make_agent(
+            discover("read_file"), calls(tool("read_file", path=str(folder / "later.txt"))),
+            say("Read it."), say("No grant."), data_dir=self.root)
+        self.addAsyncCleanup(restarted.close)
+        await restarted.chat("discord:10", "Read that file.", user_id="123")
+        self.assertIn("Authorized folders", restarted_model.requests[0][0][-1]["content"])
+        self.assertIn("1: later", restarted_model.requests[2][0][-1]["content"])
+        await restarted.chat("discord:10", "Read that file.", user_id="456")
+        self.assertNotIn("Authorized folders", restarted_model.requests[3][0][-1]["content"])
+        denied = restarted.files.run("discord:11", "123", False, (), "read_file", str(folder / "later.txt"), 1, 5)
+        self.assertIn("outside folders authorized", denied)
+
     async def test_yes_no_clarification_is_returned_to_the_model(self):
         agent, model = await self.setup_agent(
             discover("ask_user"), calls(tool("ask_user", question="Should I include examples?")), say("Okay."))

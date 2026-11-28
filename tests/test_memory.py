@@ -249,6 +249,26 @@ class DurableMemory(TempDir):
         agent.conversations.embedder = agent.notes.embedder
         return agent, fake, model
 
+    async def test_standing_preference_is_saved_and_recalled_without_a_semantic_match(self):
+        first, _, first_model = await self.agent(
+            discover("save_note"), calls(tool("save_note", text="Use metric measurements", preference=True)),
+            say("Got it."))
+        await first.chat("discord:dm:1", "I use metric for everything.", user_id="1", is_dm=True)
+        self.assertIn("even without an explicit request", first_model.requests[0][0][0]["content"])
+        self.assertIn("saved as note 1", first_model.requests[2][0][-1]["content"])
+        await first.close()
+
+        second, _, model = await self.agent(say("Recipe."), say("Recipe."))
+
+        async def down(texts, kind):
+            raise EmbedError("offline")
+
+        second.notes.embedder.embed = down
+        await second.chat("discord:dm:1", "Give me a soup recipe.", user_id="1", is_dm=True)
+        await second.chat("discord:dm:2", "Give me a soup recipe.", user_id="2", is_dm=True)
+        self.assertIn('"standing_preferences": ["Use metric measurements"]', model.requests[0][0][-1]["content"])
+        self.assertNotIn("Use metric measurements", model.requests[1][0][-1]["content"])
+
     async def test_personal_memories_recall_only_for_the_same_user_in_private(self):
         first, _, _ = await self.agent(
             discover("save_note"), calls(tool("save_note", text="Pineapple waffles")), say("Saved."))
