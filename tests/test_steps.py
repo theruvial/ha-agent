@@ -2,7 +2,7 @@
 import inspect
 import unittest
 
-from helpers import calls, make_agent, say, tool
+from helpers import calls, discover, make_agent, say, tool
 
 from ha_agent import HAAgent
 
@@ -26,10 +26,10 @@ class Steps(unittest.IsolatedAsyncioTestCase):
 
     async def test_thinking_and_one_tool(self):
         reply, events, _ = await self.run_chat(
-            think("Check the light first.", tool("status", target="Strip Light")),
+            discover("status"), think("Check the light first.", tool("status", target="Strip Light")),
             say("Strip Light is off."), mode="home")
-        self.assertEqual([e["type"] for e in events], ["model", "tool", "model"])
-        first, result, last = events
+        self.assertEqual([e["type"] for e in events], ["model", "tool", "model", "tool", "model"])
+        first, result, last = events[2:]
         self.assertEqual(first["thinking"], "Check the light first.")
         self.assertEqual([(c["name"], c["args"]) for c in first["calls"]],
                          [("status", {"target": "Strip Light"})])
@@ -56,25 +56,26 @@ class Steps(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_past_the_tool_limit_gets_no_tool_event(self):
         looping = calls(tool("status", target="Strip Light"))
-        _, events, _ = await self.run_chat(looping, looping, looping, say("Strip Light is off."),
-                                           mode="home", max_tool_calls=2)
+        _, events, _ = await self.run_chat(discover("status"), looping, looping, looping, say("Strip Light is off."),
+                                           mode="home", max_tool_calls=3)
         announced = [c["id"] for e in events if e["type"] == "model" for c in e["calls"]]
         finished = [e["id"] for e in events if e["type"] == "tool"]
-        self.assertEqual(len(announced), 3)
-        self.assertEqual(finished, announced[:2])     # the refused third call never ran
+        self.assertEqual(len(announced), 4)
+        self.assertEqual(finished, announced[:3])     # the refused fourth call never ran
 
     async def test_handoff_sends_a_note_then_the_new_mode_steps(self):
-        _, events, _ = await self.run_chat(calls(tool("switch_mode", mode="code")), say("def f(): ..."),
+        _, events, _ = await self.run_chat(discover("switch_mode"), calls(tool("switch_mode", mode="code")), say("def f(): ..."),
                                            text="dinner idea?")
-        self.assertEqual([e["type"] for e in events], ["model", "tool", "note", "model"])
-        self.assertEqual(events[2]["text"], "Switched to code mode.")
+        self.assertEqual([e["type"] for e in events], ["model", "tool", "model", "tool", "note", "model"])
+        self.assertEqual(events[4]["text"], "Switched to code mode.")
 
     async def test_device_claim_sends_its_note_in_order(self):
         _, events, _ = await self.run_chat(
             say("I'll turn the lights back on for you."),
+            discover("use", action="homeassistant.turn_on"),
             calls(tool("use", action="homeassistant.turn_on", target="Bedroom Lights")), say("On."),
             text="it's too dark in here")
-        self.assertEqual([e["type"] for e in events], ["model", "note", "model", "tool", "model"])
+        self.assertEqual([e["type"] for e in events], ["model", "note", "model", "tool", "model", "tool", "model"])
         self.assertIn("device change", events[1]["text"])
 
     async def test_text_tool_call_sends_its_note(self):
@@ -83,7 +84,7 @@ class Steps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["type"] for e in events], ["model", "note", "model"])
 
     async def test_a_raising_callback_changes_nothing(self):
-        script = [think("hmm", tool("status", target="Strip Light")), say("Strip Light is off.")]
+        script = [discover("status"), think("hmm", tool("status", target="Strip Light")), say("Strip Light is off.")]
         agent, _, plain = await make_agent(*script)
         expected = await agent.chat("c", "what's up", mode="home")
 
@@ -97,7 +98,7 @@ class Steps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ollama.requests[0][0], plain.requests[0][0])
 
     async def test_requests_are_identical_with_and_without_on_step(self):
-        script = [think("a", tool("status", target="Strip Light")), say("Off.")]
+        script = [discover("status"), think("a", tool("status", target="Strip Light")), say("Off.")]
         agent, _, without = await make_agent(*script)
         await agent.chat("c", "what's up", mode="home")
         agent, _, with_steps = await make_agent(*script)
@@ -115,16 +116,16 @@ class Steps(unittest.IsolatedAsyncioTestCase):
 
     async def test_long_results_are_capped_but_the_model_gets_all_of_it(self):
         from ha_agent.agent import STEP_RESULT_CHARS
-        agent, _, ollama = await make_agent(calls(tool("status", target="Strip Light")), say("ok"))
+        agent, _, ollama = await make_agent(discover("status"), calls(tool("status", target="Strip Light")), say("ok"))
 
         async def huge(target):
             return "x" * (STEP_RESULT_CHARS + 500)
         agent._status = huge
         events = []
         await agent.chat("c", "what's up", mode="home", on_step=events.append)
-        result = next(e for e in events if e["type"] == "tool")["result"]
+        result = next(e for e in events if e["type"] == "tool" and e["name"] == "status")["result"]
         self.assertEqual(len(result), STEP_RESULT_CHARS)
-        told = [m["content"] for m in ollama.requests[1][0] if m["role"] == "tool"][0]
+        told = [m["content"] for m in ollama.requests[2][0] if m["role"] == "tool"][-1]
         self.assertEqual(len(told), STEP_RESULT_CHARS + 500)
 
 

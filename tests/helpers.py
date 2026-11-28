@@ -3,7 +3,10 @@ import copy
 import json
 import os
 import sys
+import tempfile
 import types
+from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("HA_TOKEN", "fake")
@@ -14,6 +17,10 @@ from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
 from ha_agent import HAAgent, HAError  # noqa: E402
+from ha_agent.memory import EmbedError  # noqa: E402
+from ha_agent.modes import SEARCH_TOOLS  # noqa: E402
+
+_TEST_DATA = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 
 T = {"target": {"entity": {}}}
 EXTRA_SERVICES = [
@@ -135,6 +142,11 @@ def calls(*tool_calls, content=""):
     return {"role": "assistant", "content": content, "tool_calls": list(tool_calls)}
 
 
+def discover(name, *, action=None):
+    search = next(group for group, names in SEARCH_TOOLS.items() if name in names)
+    return calls(tool(search, query=action or name))
+
+
 def say(text):
     return {"role": "assistant", "content": text}
 
@@ -143,7 +155,13 @@ async def make_agent(*replies, **kwargs) -> tuple[HAAgent, FakeHA, FakeOllama]:
     # Most tests are about the model's tool loop; the fast path would answer their plain commands
     # first. test_fast.py turns it on.
     kwargs.setdefault("fast_path", False)
+    kwargs.setdefault("data_dir", Path(_TEST_DATA.name) / uuid4().hex)
     agent = HAAgent(ha_token="fake", **kwargs)
+
+    async def offline(texts, kind):
+        raise EmbedError("the embedding server is disabled in this test")
+
+    agent.embedder.embed = offline
     fake = FakeHA()
     agent.ha = fake
     agent.home.ha = fake

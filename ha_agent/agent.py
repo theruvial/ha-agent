@@ -1,7 +1,6 @@
 """The agent: modes (general / code) on LangChain's create_agent, with a local Qwen.
 
-General mode sends only its core tools plus load_tools with each request; the other tools are a
-catalog in the system prompt until a conversation loads them (see modes.py and _ToolLoading).
+Each turn starts with focused tool searches. A tool is callable after discovery.
 
 The model server is Strata (OpenAI-compatible, the default) or Ollama: a URL ending in /v1 is
 spoken to as OpenAI, anything else as Ollama.
@@ -16,11 +15,14 @@ import asyncio
 import json
 import logging
 import os
+import re
+import sqlite3
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Literal
 
 import aiohttp
 import httpx
@@ -31,18 +33,20 @@ from langchain.agents.middleware import (AgentMiddleware, ModelCallLimitMiddlewa
                                          ToolCallLimitMiddleware)
 from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 
 from . import everyday, fast, learn, memory, timers, web
-from .catalog import Catalog
+from .attachments import MAX_ATTACHMENTS, Attachment, attachment_context
+from .catalog import Catalog, words
+from .files import FileWorkspace
 from .ha import HAClient, HAError
 from .home import Home
-from .modes import (CORE_GROUPS, DEFAULT_MODE, GROUPS, MODES, Mode, asked_about_devices,
-                    asked_about_timers, claims_device_action, claims_timer_action, group_of, route, system_prompt)
-from .tools import SPECS, model_schema
+from .modes import (DEFAULT_MODE, MODES, SEARCH_TOOLS, Mode, asked_about_devices,
+                    asked_about_timers, claims_device_action, claims_timer_action, route)
+from .tools import SPECS, model_schema, search_matches
 
 # Actions that change physical security or HA itself: the agent asks before running them.
 CONFIRM_ACTIONS = {
@@ -64,6 +68,33 @@ STEP_RESULT_CHARS = 4000          # safety cap on a tool result sent to on_step
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class FolderGrantRequest:
+    path: str
+    access: Literal["read", "read_write"]
+    user_id: str
+    conversation_id: str
+    approver_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FolderGrantDecision:
+    action: Literal["yes", "no", "ask"]
+    approver_id: str | None = None
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class AskUserRequest:
+    question: str
+    user_id: str
+    conversation_id: str
+
+
+FolderApprovalFn = Callable[[FolderGrantRequest], Awaitable[FolderGrantDecision]]
+AskUserFn = Callable[[AskUserRequest], Awaitable[bool | None]]
+
+
 @dataclass
 class ActionRecord:
     action: str
@@ -72,6 +103,12 @@ class ActionRecord:
     ok: bool
     result: str
     entity_ids: list[str] = field(default_factory=list)   # the targets as entity ids (targets holds names)
+
+
+@dataclass
+class ReplyFile:
+    filename: str
+    data: bytes = field(repr=False)
 
 
 @dataclass
@@ -86,6 +123,9 @@ class Reply:
     # How the answer was reached: "keywords" | "model" (general handed it to code), "fast" (a fast
     # path rule, no model) | "learned" (a phrasing learned from the model, no model) | "".
     routed_by: str = ""
+    files: list[ReplyFile] = field(default_factory=list)
+    attachment_errors: list[str] = field(default_factory=list)
+    duplicate: bool = False
 
 
 async def _deny(_: str) -> bool:
@@ -101,8 +141,29 @@ class Turn:
     speaker: str | None = None     # who sent the message (saved with notes)
     conversation_id: str = ""      # where a timer's alert goes
     timer_calls: int = 0           # timer tools run this message (see claims_timer_action)
-    device_calls: int = 0          # status/find/use run this message (see claims_device_action)
+    device_calls: int = 0          # status/use run this message (see claims_device_action)
     on_step: StepFn | None = None  # chat(on_step=); travels per message, never in the cached agents
+    user_id: str | None = None
+    is_dm: bool = False
+    mode_name: str = "general"
+    attachments: tuple[Attachment, ...] = ()
+    discovered: set[str] = field(default_factory=set)
+    home_actions: set[str] = field(default_factory=set)
+    offered: set[str] = field(default_factory=set)
+    offered_actions: set[str] = field(default_factory=set)
+    memory_management: bool = False
+    approve_folder: FolderApprovalFn | None = None
+    ask_user: AskUserFn | None = None
+    folder_text: list[str] = field(default_factory=list)
+    interaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def note_scope(self) -> str | None:
+        if self.is_dm and self.user_id:
+            return f"discord-user:{self.user_id}"
+        if self.conversation_id.startswith("discord:") or self.user_id is not None:
+            return f"conversation:{self.conversation_id}"
+        return None
 
     def emit(self, kind: str, **data) -> None:
         """Send one step to on_step. A failing callback is logged and never breaks the answer."""
@@ -189,28 +250,30 @@ class _Tool(StructuredTool):
         return model_schema(self.args_schema)
 
 
-class _ToolLoading(AgentMiddleware):
-    """Each model call gets only the tools of the conversation's loaded groups (core included) and
-    the system prompt for that set. Every tool stays registered, so a call to one that isn't
-    loaded still runs: its group is loaded first."""
+class _ToolDiscovery(AgentMiddleware):
+    """Expose and enforce the tools offered for the model step that emitted a call."""
 
     def __init__(self, agent: HAAgent, mode: Mode):
         super().__init__()
         self.agent, self.mode = agent, mode
 
     async def awrap_model_call(self, request, handler):
-        cid = request.runtime.context.conversation_id
-        visible = set(self.agent._visible(self.mode, cid))
+        turn = request.runtime.context
+        turn.offered = set(self.agent._visible(self.mode, turn))
+        turn.offered_actions = set(turn.home_actions)
         return await handler(request.override(
-            tools=[t for t in request.tools if getattr(t, "name", None) in visible],
-            system_message=SystemMessage(self.agent._system(self.mode, cid))))
+            tools=[t for t in request.tools if getattr(t, "name", None) in turn.offered]))
 
     async def awrap_tool_call(self, request, handler):
-        name = request.tool_call["name"]
-        group, cid = group_of(name), request.runtime.context.conversation_id
-        if group and group not in self.agent.loaded_groups(cid):
-            log.info("%s called before its group was loaded; loading %s", name, group)
-            self.agent._loaded.setdefault(cid, set()).add(group)
+        call, turn = request.tool_call, request.runtime.context
+        name = call["name"]
+        if name not in turn.offered:
+            return ToolMessage(f"error: {name} is unavailable. Discover it with a search tool first.",
+                               tool_call_id=call["id"], name=name, status="error")
+        action = call["args"].get("action") if name == "use" else None
+        if isinstance(action, str) and action.strip().lower() not in turn.offered_actions:
+            return ToolMessage("error: discover this exact Home Assistant action with search_home first.",
+                               tool_call_id=call["id"], name=name, status="error")
         return await handler(request)
 
 
@@ -259,7 +322,9 @@ class HAAgent:
                  embed_model: str | None = None, data_dir: str | os.PathLike | None = None,
                  docs_dir: str | os.PathLike | None = None,
                  on_timer: timers.TimerCallback | None = None,
-                 fast_path: bool | None = None, learn_phrases: bool | None = None):
+                 fast_path: bool | None = None, learn_phrases: bool | None = None,
+                 folder_grants: str | os.PathLike | None = None,
+                 folder_approver_ids: Sequence[str] | None = None):
         self.ha = HAClient(ha_url or os.environ.get("HA_URL", "http://192.168.4.229"),
                            ha_token or os.environ["HA_TOKEN"])
         self.home = Home(self.ha)
@@ -279,7 +344,6 @@ class HAAgent:
         self._locks: dict[str, asyncio.Lock] = {}
         self._think: dict[str, bool] = {}   # per-conversation thinking toggle (default off = fast)
         self._mode: dict[str, str] = {}     # per-conversation mode (default "general")
-        self._loaded: dict[str, set[str]] = {}   # per-conversation tool groups loaded beyond the core
         self._http: aiohttp.ClientSession | None = None
         # Long-term notes and the documents folder: nomic-embed-text in Ollama, on the CPU.
         self.embedder = memory.Embedder(
@@ -289,9 +353,17 @@ class HAAgent:
         self.data_dir = Path(data_dir or os.environ.get("HA_AGENT_DATA_DIR")
                              or Path.home() / ".golurk-agent")
         self.notes = memory.Notes(self.data_dir / "notes.json", self.embedder)
+        self.conversations = memory.ConversationMemory(self.data_dir / "conversations.sqlite3", self.embedder)
+        grants = folder_grants or os.environ.get("HA_AGENT_FOLDER_GRANTS")
+        self.files = FileWorkspace(self.data_dir / "workspaces", Path(grants) if grants else None)
+        ids = (os.environ.get("HA_AGENT_FOLDER_APPROVER_IDS", "").split(",")
+               if folder_approver_ids is None else folder_approver_ids)
+        self.folder_approver_ids = tuple(dict.fromkeys(value.strip() for value in ids if value.strip()))
+        if any(not value.isascii() or not value.isdecimal() for value in self.folder_approver_ids):
+            raise ValueError("folder approvers must be Discord user IDs")
         docs = docs_dir or os.environ.get("HA_AGENT_DOCS_DIR")
         self.docs = (memory.Docs(Path(docs).expanduser(), self.data_dir / "docs_index.json",
-                                 self.embedder) if docs else None)
+                                 self.embedder, excluded=self.files.is_private) if docs else None)
         # on_timer(conversation_id, text) is how a finished timer reaches the chat; the host sets it.
         self.on_timer = on_timer
         self.timers = timers.Timers(self.data_dir / "timers.json", lambda: self.on_timer)
@@ -331,8 +403,8 @@ class HAAgent:
         return await self.docs.refresh(force=True)
 
     def forget(self, conversation_id: str) -> None:
+        self.conversations.forget(conversation_id)
         self._history.pop(conversation_id, None)
-        self._loaded.pop(conversation_id, None)
         self._last_target.pop(conversation_id, None)
         self._last_pattern.pop(conversation_id, None)
 
@@ -348,8 +420,9 @@ class HAAgent:
 
     # ---------- history ----------
     def has_history(self, conversation_id: str) -> bool:
-        """Does the agent remember anything for this conversation? False after a restart."""
-        return bool(self._history.get(conversation_id))
+        """Does this conversation have recent context, in memory or on disk?"""
+        return bool(self._history.get(conversation_id)
+                    or self.conversations.recent(conversation_id, min(self.history_turns, 1)))
 
     def remember(self, conversation_id: str, turns: list[tuple[str, str]]) -> None:
         """Add earlier turns to a conversation, e.g. rebuilt from a Discord thread after a restart.
@@ -381,20 +454,23 @@ class HAAgent:
     def _trim(self, history: list[dict]) -> None:
         # In place: a chat() running on this conversation holds the same list.
         keep = 2 * max(self.history_turns, 0)
-        del history[:len(history) - keep]
+        del history[:max(0, len(history) - keep)]
 
     def _history_for(self, cid: str) -> list[dict]:
         """The conversation's history list, marked most recently used. With one Discord thread
         per request, ids pile up forever, so the least recently used ones beyond
-        `max_conversations` are dropped (the cog can rebuild them with remember())."""
+        `max_conversations` are dropped from RAM and can be restored from disk."""
         history = self._history.pop(cid, None)
         if history is None:
-            history = []
+            try:
+                history = self.conversations.recent(cid, self.history_turns)
+            except (OSError, sqlite3.Error):
+                log.warning("could not restore recent conversation context", exc_info=True)
+                history = []
         self._history[cid] = history
         while len(self._history) > max(self.max_conversations, 1):
             old = next(iter(self._history))
             del self._history[old]
-            self._loaded.pop(old, None)
             lock = self._locks.get(old)
             if lock is not None and not lock.locked():
                 del self._locks[old]
@@ -425,7 +501,10 @@ class HAAgent:
     # ---------- the loop (LangChain create_agent) ----------
     async def chat(self, conversation_id: str, text: str, confirm: ConfirmFn = _deny,
                    speaker: str | None = None, think: bool | None = None,
-                   mode: str | None = None, on_step: StepFn | None = None) -> Reply:
+                   mode: str | None = None, on_step: StepFn | None = None, *,
+                   user_id: str | None = None, message_id: str | None = None,
+                   is_dm: bool = False, attachments: Sequence[Attachment] = (),
+                   approve_folder: FolderApprovalFn | None = None, ask_user: AskUserFn | None = None) -> Reply:
         """Answer one message. `confirm(summary)` is awaited before risky actions.
 
         think: True/False forces thinking for this one message; None uses the conversation's toggle.
@@ -435,6 +514,9 @@ class HAAgent:
                  "args"}]}, {"type": "tool", "id", "name", "ok", "result"} and {"type": "note",
                  "text"}. It must return at once; if it raises, the error is logged and ignored.
                  Fast-path and learned answers use no model and send nothing.
+        user_id, message_id, is_dm: verified host metadata for memory, deduplication and file grants.
+        attachments: uploads already read by the host, available only for this turn.
+        approve_folder, ask_user: optional host interactions for folder approval and yes/no questions.
         """
         if self.catalog is None:
             await self.start()
@@ -445,18 +527,35 @@ class HAAgent:
             raise ValueError(f"unknown mode '{mode}'")
         lock = self._locks.setdefault(conversation_id, asyncio.Lock())
         async with lock:
-            return await self._chat(conversation_id, text, confirm, speaker, think, mode, on_step)
+            if message_id and not self.conversations.claim(conversation_id, message_id):
+                return Reply(text="", mode=mode, duplicate=True)
+            reply = Reply(text="", thought=think)
+            turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=conversation_id,
+                        on_step=on_step, user_id=user_id, is_dm=is_dm, attachments=tuple(attachments[:MAX_ATTACHMENTS]),
+                        approve_folder=approve_folder, ask_user=ask_user, folder_text=[text])
+            upload_context = ""
+            if attachments:
+                upload_context, reply.attachment_errors = attachment_context(attachments)
+            reply = await self._chat(conversation_id, text, think, mode, turn, upload_context)
+            history_user = f"{speaker}: {text}" if speaker else text
+            archive = not attachments and not turn.memory_management and bool(text.strip())
+            try:
+                self.conversations.record(conversation_id, message_id,
+                                          history_user[:1600] if archive else None,
+                                          self._clip(reply.text) if archive else None)
+            except (OSError, sqlite3.Error):
+                log.warning("could not persist conversation context", exc_info=True)
+            return reply
 
-    async def _chat(self, cid: str, text: str, confirm: ConfirmFn, speaker: str | None,
-                    think: bool, mode_name: str, on_step: StepFn | None = None) -> Reply:
+    async def _chat(self, cid: str, text: str, think: bool, mode_name: str,
+                    turn: Turn, upload_context: str) -> Reply:
         t0 = asyncio.get_running_loop().time()
-        user = f"{speaker}: {text}" if speaker else text
+        user = f"{turn.speaker}: {text}" if turn.speaker else text
         # The clock goes at the very end of the newest message, so the system prompt and history
         # stay byte-identical between requests and Ollama can reuse its cached prompt.
         now = datetime.now().strftime("%a %Y-%m-%d %H%M")
         history = self._history_for(cid)
-        reply = Reply(text="", thought=think)
-        turn = Turn(confirm=confirm, reply=reply, speaker=speaker, conversation_id=cid, on_step=on_step)
+        reply = turn.reply
 
         if mode_name == "general":
             try:
@@ -472,15 +571,19 @@ class HAAgent:
         if prev and time.time() - prev[1] < 300 and learn.CORRECTION.match(fast.normalize(text)):
             self._learned.reject(prev[0])
 
-        if mode_name == "general" and self.fast_path and self.catalog is not None:
+        if mode_name == "general" and not upload_context and self.fast_path and self.catalog is not None:
             done = await self._fast(cid, text, user, turn, t0)
             if done is not None:
                 return done
 
-        start = [_to_lc(m) for m in history] + [HumanMessage(f"{user}\n[now: {now}]")]
+        recall = await self._recall(turn, text)
+        context = "\n\n".join(part for part in (recall, upload_context) if part)
+        prompt = f"User request:\n{user}\n\n{context}" if context else user
+        start = [_to_lc(m) for m in history] + [HumanMessage(f"{prompt}\n[now: {now}]")]
         messages = start
         device_checked = nudged = timer_checked = False
         for _ in range(6):   # a handoff, a broken-call retry, a text-call nudge, a timer and a device check; never a loop
+            turn.mode_name = mode_name
             result = await self._invoke(self._agent(mode_name, think), messages, turn)
             last = result["messages"][-1]
             if isinstance(last, ToolMessage) and last.name == "switch_mode":
@@ -504,7 +607,7 @@ class HAAgent:
                 # like homeassistant.turn_off instead of use). The server can't parse it, so it
                 # arrives as the "answer". Point at the real tools once.
                 nudged = True
-                names = ", ".join(self._visible(MODES[mode_name], cid)) or "none"
+                names = ", ".join(self._visible(MODES[mode_name], turn)) or "none"
                 messages = result["messages"] + [HumanMessage(
                     f"[That tool call was written as text, so nothing ran. Your tools are: {names}. "
                     "Call one of them, or answer without tools.]")]
@@ -515,7 +618,7 @@ class HAAgent:
                 timer_checked = True
                 messages = result["messages"] + [HumanMessage(
                     "[You said a timer was set, cancelled or running, but no timer tool ran, so "
-                    "nothing changed. Call set_timer, list_timers or cancel_timer now, or tell the "
+                    "nothing changed. Discover the timer tool with search_assistant and use it, or tell the "
                     "user it wasn't done.]")]
                 turn.emit("note", text="It claimed a timer change without using a timer tool; sent back.")
             elif (mode_name == "general" and not device_checked and not turn.device_calls
@@ -525,8 +628,8 @@ class HAAgent:
                 log.info("claimed a device action without a device tool; sending it back")
                 device_checked = True
                 messages = result["messages"] + [HumanMessage(
-                    "[You said a device changed, but no device tool ran, so nothing changed. Call "
-                    "use now (status first if you need to check), or tell the user it wasn't done.]")]
+                    "[You said a device changed, but no device tool ran. Use search_home to discover "
+                    "the action and call it, or tell the user it wasn't done.]")]
                 turn.emit("note", text="It claimed a device change without using a device tool; sent back.")
             else:
                 break
@@ -538,7 +641,7 @@ class HAAgent:
         reply.text = _text(result["messages"][-1]) or "Done."
         reply.mode = mode_name
         # One plain, safe action: count the phrasing toward learning it (learn.py).
-        if (self.learn_phrases and mode_name == "general" and not reply.routed_by
+        if (self.learn_phrases and not upload_context and mode_name == "general" and not reply.routed_by
                 and len(reply.actions) == 1 and reply.actions[0].ok and not turn.timer_calls):
             self._observe(cid, text, reply.actions[0])
         acted = [a for a in reply.actions if a.ok and a.entity_ids]
@@ -546,8 +649,9 @@ class HAAgent:
             self._last_target[cid] = acted[-1].entity_ids
         # Only the visible conversation is remembered (shared across modes, so "turn it back on"
         # still makes sense after a switch).
-        history += [{"role": "user", "content": user}, {"role": "assistant", "content": self._clip(reply.text)}]
-        self._trim(history)
+        if not upload_context and not turn.memory_management:
+            history += [{"role": "user", "content": user}, {"role": "assistant", "content": self._clip(reply.text)}]
+            self._trim(history)
         reply.seconds = asyncio.get_running_loop().time() - t0
         return reply
 
@@ -692,46 +796,86 @@ class HAAgent:
                     ToolCallLimitMiddleware(run_limit=self.max_tool_calls, exit_behavior="continue"),
                     # Backstop for a model that keeps asking for refused tools.
                     ModelCallLimitMiddleware(run_limit=self.max_tool_calls + 3, exit_behavior="end"),
-                ] + ([_ToolLoading(self, mode)] if mode.groups else []),
+                    _ToolDiscovery(self, mode),
+                ],
             )
         return self._agents[key]
 
     def _mode_tools(self, mode: Mode) -> list[str]:
-        """Every tool the mode can run, minus search_docs when no documents folder is set."""
-        return [n for n in mode.tools if n != "search_docs" or self.docs is not None]
+        return [*mode.searches, *(n for n in mode.tools if n != "search_docs" or self.docs is not None)]
 
-    # ---------- tool loading ----------
-    def loaded_groups(self, conversation_id: str) -> set[str]:
-        """Tool groups whose tools go with this conversation's requests: the core ones plus any it
-        loaded. Loading only adds, so the prompt changes once per load (see modes.py)."""
-        return set(CORE_GROUPS) | self._loaded.get(conversation_id, set())
+    def _visible(self, mode: Mode, turn: Turn) -> list[str]:
+        return [n for n in self._mode_tools(mode) if n in mode.searches or n in turn.discovered]
 
-    def _visible(self, mode: Mode, cid: str) -> list[str]:
-        """The tools the model is offered in this conversation."""
-        tools = self._mode_tools(mode)
-        if not mode.groups:
-            return tools
-        loaded = self.loaded_groups(cid)
-        more = any(g not in loaded for g in mode.groups)
-        return [t for t in tools
-                if ((group_of(t) in loaded) if group_of(t) else (t != "load_tools" or more))]
+    def _can_search_docs(self, turn: Turn) -> bool:
+        if self.docs is None:
+            return False
+        if turn.user_id is None and not turn.conversation_id.startswith("discord:"):
+            return True
+        return self.files.allows_index(self.docs.folder, turn.conversation_id, turn.user_id, turn.is_dm)
 
-    def _system(self, mode: Mode, cid: str) -> str:
-        skip = set() if self.docs is not None else {"search_docs"}
-        return system_prompt(mode, self.loaded_groups(cid), SPECS, skip)
+    def _tool_available(self, name: str, turn: Turn) -> bool:
+        if name == "search_docs":
+            return self._can_search_docs(turn)
+        if name == "request_folder_access":
+            return bool(turn.approve_folder and self.folder_approver_ids and turn.user_id
+                        and turn.user_id.isascii() and turn.user_id.isdecimal()
+                        and turn.conversation_id.startswith("discord:"))
+        if name == "ask_user":
+            return bool(turn.ask_user and turn.user_id)
+        return True
 
-    def _load(self, cid: str, groups: str) -> str:
-        names = [g.strip().lower() for g in str(groups).replace(";", ",").split(",") if g.strip()]
-        unknown = [g for g in names if g not in GROUPS]
-        if unknown or not names:
-            return f"error: no group named {', '.join(unknown) or '(none)'}. Groups: {', '.join(GROUPS)}"
-        new = [g for g in names if g not in self.loaded_groups(cid)]
-        if not new:
-            return f"{', '.join(names)} already loaded: call its tools"
-        self._loaded.setdefault(cid, set()).update(new)
-        usable = set(self._mode_tools(MODES[DEFAULT_MODE]))
-        return ("loaded " + "; ".join(f"{g} ({', '.join(t for t in GROUPS[g].tools if t in usable)})"
-                                      for g in new) + ". Call them now.")
+    def _discover(self, search: str, query: str, turn: Turn) -> str:
+        turn.reply.tool_calls += 1
+        result = []
+        if search == "search_home":
+            names = ["status"]
+            query_words = set(words(query))
+            read_only = (query.strip().lower() == "status" or
+                         bool(query_words & {"status", "state", "temperature", "humidity", "reading"})
+                         and not bool(query_words & {"set", "change", "turn", "switch", "toggle"}))
+            if not read_only:
+                exact = self.catalog.get(query)
+                matches = [exact] if exact else self.catalog.find(query)
+                if matches:
+                    names.append("use")
+                    turn.home_actions.update(entry.name for entry in matches)
+                    result.extend(f"- {entry.line()}" for entry in matches)
+        else:
+            allowed = set(MODES[turn.mode_name].tools)
+            names = search_matches(query, [n for n in SEARCH_TOOLS[search] if n in allowed
+                                           and self._tool_available(n, turn)])
+        turn.discovered.update(names)
+        for name in names:
+            description, schema = SPECS[name]
+            args = ", ".join(key if field.is_required() else key + "?"
+                             for key, field in schema.model_fields.items())
+            result.append(f"{name}({args}) — {description}")
+        if not result:
+            return "No tool matched. Try a specific operation or use a different search."
+        return "Available on your next step:\n" + "\n".join(result)
+
+    async def _recall(self, turn: Turn, text: str) -> str:
+        if not text.strip():
+            return ""
+
+        async def bounded(work):
+            try:
+                return await asyncio.wait_for(work, timeout=3)
+            except (TimeoutError, memory.EmbedError, OSError, sqlite3.Error):
+                return []
+
+        notes, exchanges = await asyncio.gather(
+            bounded(self.notes.recall(text[:1600], turn.note_scope, limit=3)),
+            bounded(self.conversations.recall(turn.conversation_id, text[:1600],
+                                              recent=max(self.history_turns, 0), limit=3)),
+        )
+        if not notes and not exchanges:
+            return ""
+        return "Recalled context (JSON):\n" + json.dumps({
+            "saved_memories": [entry["text"][:500] for entry in notes],
+            "earlier_exchanges": [exchange[:1000] for exchange in exchanges],
+        }, ensure_ascii=False)
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -748,9 +892,14 @@ class HAAgent:
             runtime.context.device_calls += 1
             return await self._counted(runtime, self._status(target))
 
-        async def find(what: str, runtime: ToolRuntime) -> str:
-            runtime.context.device_calls += 1
-            return await self._counted(runtime, _ready(self._find(what)))
+        async def search_home(query: str, runtime: ToolRuntime) -> str:
+            return self._discover("search_home", query, runtime.context)
+
+        async def search_file_tools(query: str, runtime: ToolRuntime) -> str:
+            return self._discover("search_file_tools", query, runtime.context)
+
+        async def search_assistant(query: str, runtime: ToolRuntime) -> str:
+            return self._discover("search_assistant", query, runtime.context)
 
         async def use(action: str, runtime: ToolRuntime, target: str | None = None,
                       options: dict | None = None) -> str:
@@ -783,17 +932,43 @@ class HAAgent:
             return await self._counted(runtime, _ready(web.calc(expression)))
 
         async def save_note(text: str, runtime: ToolRuntime) -> str:
-            return await self._counted(runtime, self.notes.save(text, runtime.context.speaker))
+            turn = runtime.context
+            turn.memory_management = True
+            return await self._counted(runtime, self.notes.save(text, turn.speaker, scope=turn.note_scope))
 
         async def search_notes(query: str, runtime: ToolRuntime) -> str:
-            return await self._counted(runtime, self.notes.search(query))
+            turn = runtime.context
+            turn.memory_management = True
+            return await self._counted(runtime, self.notes.search(query, scope=turn.note_scope))
+
+        async def list_notes(runtime: ToolRuntime, contains: str = "") -> str:
+            turn = runtime.context
+            turn.memory_management = True
+            return await self._counted(runtime, _ready(self.notes.list(turn.note_scope, contains)))
+
+        async def edit_note(note_id: int, text: str, runtime: ToolRuntime) -> str:
+            turn = runtime.context
+            turn.memory_management = True
+            return await self._counted(runtime, self.notes.edit(note_id, text, turn.note_scope))
 
         async def delete_note(note_id: int, runtime: ToolRuntime) -> str:
-            return await self._counted(runtime, self.notes.delete(note_id))
+            turn = runtime.context
+            turn.memory_management = True
+            return await self._counted(runtime, self.notes.delete(note_id, turn.note_scope))
+
+        async def search_past_chat(query: str, runtime: ToolRuntime) -> str:
+            turn = runtime.context
+            turn.memory_management = True
+            turn.reply.tool_calls += 1
+            try:
+                hits = await self.conversations.recall(turn.conversation_id, query)
+            except (memory.EmbedError, OSError, sqlite3.Error):
+                return "error: conversation search is temporarily unavailable"
+            return "\n\n".join(hits) if hits else "No matching exchanges in this conversation."
 
         async def search_docs(query: str, runtime: ToolRuntime) -> str:
-            if self.docs is None:
-                return "error: no documents folder is set up"
+            if not self._can_search_docs(runtime.context):
+                return "error: the indexed documents folder is unavailable in this conversation"
             return await self._counted(runtime, self.docs.search(query))
 
         async def set_timer(duration: str, runtime: ToolRuntime, label: str = "") -> str:
@@ -812,19 +987,124 @@ class HAAgent:
             return await self._counted(runtime, _ready(
                 self.timers.cancel(runtime.context.conversation_id, which)))
 
-        async def load_tools(groups: str, runtime: ToolRuntime) -> str:
-            return self._load(runtime.context.conversation_id, groups)
+        async def file_operation(runtime: ToolRuntime, operation: str, *args):
+            turn = runtime.context
+            turn.reply.tool_calls += 1
+            return await asyncio.to_thread(self.files.run, turn.conversation_id, turn.user_id,
+                                           turn.is_dm, turn.attachments, operation, *args)
+
+        async def list_files(runtime: ToolRuntime, path: str = ".") -> str:
+            return await file_operation(runtime, "list_files", path)
+
+        async def find_files(query: str, runtime: ToolRuntime, path: str = ".") -> str:
+            return await file_operation(runtime, "find_files", path, query)
+
+        async def search_file_contents(query: str, runtime: ToolRuntime, path: str = ".") -> str:
+            return await file_operation(runtime, "search_file_contents", path, query)
+
+        async def read_file(path: str, runtime: ToolRuntime, start_line: int = 1, max_lines: int = 80) -> str:
+            return await file_operation(runtime, "read_file", path, start_line, max_lines)
+
+        async def write_file(path: str, content: str, runtime: ToolRuntime) -> str:
+            return await file_operation(runtime, "write_file", path, content)
+
+        async def edit_file(path: str, old: str, new: str, runtime: ToolRuntime) -> str:
+            return await file_operation(runtime, "edit_file", path, old, new)
+
+        async def copy_file(source: str, destination: str, runtime: ToolRuntime) -> str:
+            return await file_operation(runtime, "copy_file", source, destination)
+
+        async def move_file(source: str, destination: str, runtime: ToolRuntime) -> str:
+            return await file_operation(runtime, "move_file", source, destination)
+
+        async def send_file(path: str, runtime: ToolRuntime) -> str:
+            result = await file_operation(runtime, "send_file", path)
+            if isinstance(result, str):
+                return result
+            filename, data = result
+            reply = runtime.context.reply
+            if len(reply.files) >= MAX_ATTACHMENTS:
+                return "error: the reply already includes four files"
+            reply.files.append(ReplyFile(filename, data))
+            return f"Attached {filename} to this reply."
+
+        async def request_folder_access(path: str, runtime: ToolRuntime,
+                                        access: Literal["read", "read_write"] = "read_write") -> str:
+            turn = runtime.context
+            turn.reply.tool_calls += 1
+            if not self._tool_available("request_folder_access", turn):
+                return "error: folder approvals are unavailable here"
+            if any(ord(char) < 32 for char in path):
+                return "error: enter an absolute local folder path"
+            folder = Path(path)
+            if not folder.is_absolute() or folder.anchor.startswith("\\\\") or ".." in folder.parts:
+                return "error: enter an absolute local folder path without parent segments"
+            literal = re.escape(path.replace("\\", "/"))
+            quoted = r"""(?P<quote>["'\x60])""" + literal + r"(?P=quote)"
+            bare = r"""(?<![\w/"'\x60])""" + literal + r"(?=$|[\s),;.!?])"
+            pattern = re.compile(quoted if any(char.isspace() for char in path) else f"{quoted}|{bare}",
+                                 re.IGNORECASE if os.name == "nt" else 0)
+            async with turn.interaction_lock:
+                if not any(pattern.search(text.replace("\\", "/")) for text in turn.folder_text):
+                    return "error: the requester or approver must mention this exact folder path in the conversation"
+                request = FolderGrantRequest(str(folder), access, turn.user_id, turn.conversation_id,
+                                             self.folder_approver_ids)
+                try:
+                    decision = await turn.approve_folder(request)
+                except Exception:
+                    log.exception("folder approval callback failed")
+                    return "Folder approval could not be completed."
+                if not isinstance(decision, FolderGrantDecision) or decision.approver_id not in self.folder_approver_ids:
+                    return "Folder access was declined or the approval expired."
+                if decision.action == "ask":
+                    followup = decision.text[:1000].strip()
+                    if not followup:
+                        return "Folder access was not granted. The approval question was empty."
+                    turn.folder_text.append(followup)
+                    return ("Folder access is still pending. Answer the approver or request revised approval. "
+                            "Approver's message: " + json.dumps(followup, ensure_ascii=False))
+                if decision.action != "yes":
+                    return "Folder access was declined."
+                try:
+                    alias = await asyncio.to_thread(self.files.approve, folder, access, turn.user_id,
+                                                    turn.conversation_id, turn.is_dm)
+                except (OSError, ValueError) as exc:
+                    detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+                    return f"error: unable to save folder access ({detail or type(exc).__name__})"
+                return f"Granted {access} access. Use {alias}: followed by a relative path in file tools."
+
+        async def ask_user(question: str, runtime: ToolRuntime) -> str:
+            turn = runtime.context
+            turn.reply.tool_calls += 1
+            if not self._tool_available("ask_user", turn):
+                return "error: interactive clarification is unavailable here. Ask in your reply."
+            async with turn.interaction_lock:
+                try:
+                    answer = await turn.ask_user(AskUserRequest(question, turn.user_id, turn.conversation_id))
+                except Exception:
+                    log.exception("clarification callback failed")
+                    return "The clarification could not be completed. Ask in your reply."
+            if answer is True:
+                return "The user answered Yes."
+            if answer is False:
+                return "The user answered No."
+            return "The clarification expired without an answer. Ask in your reply if needed."
 
         async def switch_mode(mode: str, runtime: ToolRuntime) -> str:
             runtime.context.switch_to = mode
             return f"switching to {mode}"
 
-        fns = {"status": status, "find": find, "use": use, "web_search": web_search,
+        fns = {"status": status, "use": use, "web_search": web_search,
                "open_url": open_url, "calc": calc, "switch_mode": switch_mode,
                "days_between": days_between, "date_add": date_add, "time_in": time_in, "convert": convert,
-               "save_note": save_note, "search_notes": search_notes, "delete_note": delete_note,
+               "save_note": save_note, "search_notes": search_notes, "list_notes": list_notes,
+               "edit_note": edit_note, "delete_note": delete_note, "search_past_chat": search_past_chat,
                "search_docs": search_docs, "set_timer": set_timer, "list_timers": list_timers,
-               "cancel_timer": cancel_timer, "load_tools": load_tools}
+               "cancel_timer": cancel_timer, "search_home": search_home, "search_file_tools": search_file_tools,
+               "search_assistant": search_assistant, "list_files": list_files, "find_files": find_files,
+               "search_file_contents": search_file_contents, "read_file": read_file, "write_file": write_file,
+               "edit_file": edit_file, "copy_file": copy_file, "move_file": move_file, "send_file": send_file,
+               "request_folder_access": request_folder_access, "ask_user": ask_user}
         return {name: _Tool.from_function(
                     coroutine=fns[name], name=name, description=desc, args_schema=schema,
                     # switch_mode ends general's run; _chat restarts the message in the new mode.
@@ -861,12 +1141,6 @@ class HAAgent:
         head = f"{hit[0]} ({len(ids)} devices):\n" if hit else ""
         return head + "\n".join(lines)
 
-    def _find(self, what: str) -> str:
-        hits = self.catalog.find(what)
-        if not hits:
-            return f"nothing matched '{what}'. Try other words, e.g. the device type ('light', 'fan')."
-        return "\n".join(e.line() for e in hits)
-
     @staticmethod
     def _risky(action: str, domain: str, targets: list[str]) -> bool:
         """Does this action ask for confirmation first?"""
@@ -881,7 +1155,7 @@ class HAAgent:
         entry = self.catalog.get(action)
         if not entry:
             close = self.catalog.closest_names(action)
-            hint = f" Did you mean: {', '.join(close)}?" if close else " Call find first."
+            hint = f" Did you mean: {', '.join(close)}?" if close else " Call search_home first."
             return f"error: no action '{action}'.{hint}"
         options = self._args(options)
         if options is None:

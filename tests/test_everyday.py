@@ -5,7 +5,7 @@ from datetime import datetime
 import helpers  # noqa: F401  (sets HA_TOKEN / sys.path)
 
 from ha_agent import everyday as e, web
-from ha_agent.modes import GROUPS, MODES
+from ha_agent.modes import MODES, SEARCH_TOOLS
 from ha_agent.tools import SPECS
 
 NOW = datetime(2026, 11, 24, 14, 5)
@@ -143,7 +143,7 @@ class Wiring(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, SPECS)
                 self.assertIn(name, MODES["general"].tools)
-                self.assertIn(name, GROUPS["math"].guidance)
+                self.assertIn(name, SEARCH_TOOLS["search_assistant"])
 
 
 if __name__ == "__main__":

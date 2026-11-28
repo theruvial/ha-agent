@@ -17,8 +17,12 @@ import base64
 import json
 import math
 import os
+import re
+import sqlite3
+import stat
 import time
 from array import array
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -26,6 +30,7 @@ from typing import Callable
 import aiohttp
 
 from . import web_read
+from .files import is_direct_directory, is_linked
 
 DEFAULT_EMBED_URL = "http://127.0.0.1:11434"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
@@ -131,72 +136,227 @@ class _Store:
 
 
 class Notes:
-    """Things the user asked the assistant to remember, shared by every conversation."""
+    """Things explicitly saved within a personal or conversation scope."""
 
     def __init__(self, path: Path, embedder: Embedder):
         self.embedder = embedder
         self.store = _Store(path)
         self._lock = asyncio.Lock()
 
-    async def save(self, text: str, by: str | None = None) -> str:
+    def has_notes(self, scope: str | None) -> bool:
+        return any(e.get("scope") == scope for e in self.store.entries)
+
+    async def save(self, text: str, by: str | None = None, scope: str | None = None) -> str:
         text = " ".join((text or "").split())
         if not text:
             return "error: nothing to save"
         async with self._lock:
             for e in self.store.entries:
-                if e["text"].lower() == text.lower():
+                if e.get("scope") == scope and e["text"].lower() == text.lower():
                     return f"already saved as note {e['id']}"
             [vec] = await self.embedder.embed([text], "document")
             nid = max((e["id"] for e in self.store.entries), default=0) + 1
-            entry = {"id": nid, "text": text, "saved": datetime.now().strftime("%Y-%m-%d")}
+            entry = {"id": nid, "text": text, "saved": datetime.now().strftime("%Y-%m-%d"),
+                     "scope": scope, "model": self.embedder.model}
             if by:
                 entry["by"] = by
             self.store.entries.append({**entry, "vector": vec})
+            if "legacy_model" not in self.store.meta:
+                self.store.meta["legacy_model"] = self.store.meta.get("model", self.embedder.model)
             self.store.meta["model"] = self.embedder.model
             self.store.save()
         return f"saved as note {nid}"
 
-    async def search(self, query: str, limit: int = 5) -> str:
-        if not self.store.entries:
-            return "no notes saved yet"
+    def list(self, scope: str | None, contains: str = "") -> str:
+        entries = [e for e in self.store.entries
+                   if e.get("scope") == scope and contains.casefold() in e["text"].casefold()]
+        recent = entries[-20:]
+        output = [f"note {e['id']}: {e['text']}" for e in recent]
+        if len(entries) > len(recent):
+            output.append("[Showing the 20 most recent notes. Search to find older notes.]")
+        return "\n".join(output) or "no notes saved yet"
+
+    async def recall(self, query: str, scope: str | None, limit: int = 5) -> list[dict]:
+        entries = [e for e in self.store.entries if e.get("scope") == scope]
+        if not entries:
+            return []
         [q] = await self.embedder.embed([query], "query")
-        hits = self.store.ranked(q, NOTE_MIN_SCORE)[:limit]
+        # Legacy notes have only store-level model metadata.
+        old_model = self.store.meta.get("legacy_model", self.store.meta.get("model"))
+        compatible = [e for e in entries if e.get("model", old_model) == self.embedder.model]
+        return _rank(q, compatible, NOTE_MIN_SCORE)[:limit]
+
+    async def search(self, query: str, limit: int = 5, scope: str | None = None) -> str:
+        if not self.has_notes(scope):
+            return "no notes saved yet"
+        hits = await self.recall(query, scope, limit)
         if not hits:
             return f"no note matches {query!r}"
         return "\n".join(f"note {e['id']} ({e['saved']}{', from ' + e['by'] if e.get('by') else ''}): "
-                         f"{e['text']}" for _, e in hits)
+                         f"{e['text']}" for e in hits)
 
-    async def delete(self, note_id: int) -> str:
+    async def delete(self, note_id: int, scope: str | None = None) -> str:
         async with self._lock:
             for i, e in enumerate(self.store.entries):
-                if e["id"] == note_id:
+                if e["id"] == note_id and e.get("scope") == scope:
                     del self.store.entries[i]
                     self.store.save()
                     return f"deleted note {note_id}: {e['text']}"
         return f"error: there's no note {note_id}. Call search_notes to find the right number."
 
+    async def edit(self, note_id: int, text: str, scope: str | None) -> str:
+        text = " ".join(text.split())
+        if not text:
+            return "error: enter the corrected memory"
+        async with self._lock:
+            for i, entry in enumerate(self.store.entries):
+                if entry["id"] == note_id and entry.get("scope") == scope:
+                    [vector] = await self.embedder.embed([text], "document")
+                    self.store.entries[i] = {**entry, "text": text, "vector": vector,
+                                             "model": self.embedder.model}
+                    self.store.save()
+                    return f"updated note {note_id}"
+        return f"error: there's no note {note_id} in this conversation's memory scope"
+
+
+def _rank(query: array, entries: list[dict], minimum: float) -> list[dict]:
+    scored = sorted(((_dot(query, e["vector"]), e) for e in entries if len(e["vector"]) == len(query)),
+                    key=lambda item: -item[0])
+    if not scored or scored[0][0] < minimum:
+        return []
+    floor = max(minimum, scored[0][0] - MARGIN)
+    return [entry for score, entry in scored if score >= floor]
+
+
+class ConversationMemory:
+    """Bounded durable exchanges, indexed lazily with the configured embedding model."""
+
+    def __init__(self, path: Path, embedder: Embedder):
+        self.path = path
+        self.embedder = embedder
+
+    @contextmanager
+    def _connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS exchanges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, message TEXT,
+                user_text TEXT, answer TEXT, model TEXT, vector TEXT,
+                UNIQUE(conversation, message)
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS exchanges_recent ON exchanges(conversation, id DESC)")
+            yield db
+
+    def claim(self, cid: str, message_id: str) -> bool:
+        with self._connect() as db:
+            result = db.execute("INSERT OR IGNORE INTO exchanges(conversation, message) VALUES (?, ?)",
+                                (cid, message_id))
+            if result.rowcount:
+                self._prune(db, cid)
+            return bool(result.rowcount)
+
+    def record(self, cid: str, message_id: str | None, user: str | None, answer: str | None) -> None:
+        if user is None and message_id is None:
+            return
+        with self._connect() as db:
+            if message_id is None:
+                db.execute("INSERT INTO exchanges(conversation, user_text, answer) VALUES (?, ?, ?)",
+                           (cid, user, answer))
+                self._prune(db, cid)
+            elif user is not None:
+                db.execute("UPDATE exchanges SET user_text = ?, answer = ? WHERE conversation = ? AND message = ?",
+                           (user, answer, cid, message_id))
+
+    @staticmethod
+    def _prune(db: sqlite3.Connection, cid: str) -> None:
+        db.execute("""DELETE FROM exchanges WHERE conversation = ? AND id < (
+            SELECT id FROM exchanges WHERE conversation = ? ORDER BY id DESC LIMIT 1 OFFSET 499
+        )""", (cid, cid))
+
+    def recent(self, cid: str, limit: int) -> list[dict]:
+        if limit <= 0:
+            return []
+        with self._connect() as db:
+            rows = db.execute("""SELECT user_text, answer FROM exchanges
+                WHERE conversation = ? AND user_text IS NOT NULL ORDER BY id DESC LIMIT ?""",
+                              (cid, limit)).fetchall()
+        return [{"role": role, "content": text} for user, answer in reversed(rows)
+                for role, text in (("user", user), ("assistant", answer))]
+
+    def forget(self, cid: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM exchanges WHERE conversation = ? AND message IS NULL", (cid,))
+            db.execute("""UPDATE exchanges SET user_text = NULL, answer = NULL, model = NULL, vector = NULL
+                WHERE conversation = ?""", (cid,))
+
+    async def recall(self, cid: str, query: str, recent: int = 0, limit: int = 4) -> list[str]:
+        with self._connect() as db:
+            rows = db.execute("""SELECT id, user_text, answer, model, vector FROM exchanges
+                WHERE conversation = ? AND user_text IS NOT NULL ORDER BY id DESC LIMIT 500 OFFSET ?""",
+                              (cid, recent)).fetchall()
+        if not rows:
+            return []
+        entries = []
+        pending = []
+        for rowid, user, answer, model, vector in rows:
+            entry = {"id": rowid, "text": f"User: {user}\nAssistant: {answer}"}
+            if model == self.embedder.model and vector:
+                entry["vector"] = _unpack(vector)
+                entries.append(entry)
+            else:
+                pending.append(entry)
+        # Prioritize unindexed exchanges with query terms, then backfill the rest over time.
+        terms = set(re.findall(r"\w{3,}", query.casefold()))
+        pending.sort(key=lambda entry: -len(terms.intersection(re.findall(r"\w{3,}", entry["text"].casefold()))))
+        pending = pending[:24]
+        [q] = await self.embedder.embed([query], "query")
+        if pending:
+            vectors = await self.embedder.embed([entry["text"] for entry in pending], "document")
+            with self._connect() as db:
+                for entry, vector in zip(pending, vectors):
+                    result = db.execute("""UPDATE exchanges SET model = ?, vector = ?
+                        WHERE id = ? AND conversation = ? AND user_text IS NOT NULL""",
+                                        (self.embedder.model, _pack(vector), entry["id"], cid))
+                    if result.rowcount:
+                        entries.append({**entry, "vector": vector})
+        return [entry["text"] for entry in _rank(q, entries, NOTE_MIN_SCORE)[:limit]]
+
 
 class Docs:
     """A folder of the user's files, chunked and embedded; re-indexed when files change."""
 
-    def __init__(self, folder: Path, path: Path, embedder: Embedder):
+    def __init__(self, folder: Path, path: Path, embedder: Embedder,
+                 excluded: Callable[[Path], bool] | None = None):
         self.folder, self.embedder = folder, embedder
+        self.excluded = excluded
         self.store = _Store(path)
         self._lock = asyncio.Lock()
         self._checked = 0.0
 
     def _files(self) -> dict[str, tuple[float, int]]:
         found = {}
+        if not is_direct_directory(self.folder.absolute()):
+            raise EmbedError("the documents folder must be a direct directory")
         for root, dirs, names in os.walk(self.folder):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            valid_dirs = []
+            for directory in dirs:
+                try:
+                    path = Path(root, directory)
+                    if (not directory.startswith(".") and not is_linked(path.lstat())
+                            and (self.excluded is None or not self.excluded(path))):
+                        valid_dirs.append(directory)
+                except OSError:
+                    continue
+            dirs[:] = valid_dirs
             for n in names:
                 p = Path(root, n)
                 if p.suffix.lower() in TEXT_EXTS or (p.suffix.lower() == ".pdf" and _has_pdf()):
                     try:
-                        st = p.stat()
+                        st = p.lstat()
                     except OSError:
                         continue
-                    if st.st_size <= DOC_MAX_FILE_BYTES:
+                    if (not is_linked(st) and stat.S_ISREG(st.st_mode) and st.st_size <= DOC_MAX_FILE_BYTES
+                            and (self.excluded is None or not self.excluded(p))):
                         found[str(p.relative_to(self.folder))] = (st.st_mtime, st.st_size)
         return found
 
@@ -209,12 +369,15 @@ class Docs:
                 raise EmbedError(f"the documents folder {self.folder} doesn't exist")
             files = await asyncio.to_thread(self._files)
             have = {e["file"]: (e["mtime"], e["size"]) for e in self.store.entries}
-            if self.store.meta.get("model") not in (None, self.embedder.model):
-                have = {}                                   # new model: vectors don't compare
-                self.store.entries = []
+            source = str(self.folder.resolve())
+            changed_index = (self.store.meta.get("model") != self.embedder.model
+                             or self.store.meta.get("source") != source)
+            entries = [] if changed_index else self.store.entries
+            if changed_index:
+                have = {}
             changed = [f for f, sig in files.items() if have.get(f) != tuple(sig)]
             gone = set(have) - set(files)
-            keep = [e for e in self.store.entries if e["file"] not in gone and e["file"] not in changed]
+            keep = [e for e in entries if e["file"] not in gone and e["file"] not in changed]
             added = 0
             for f in changed:
                 chunks = await asyncio.to_thread(_read_chunks, self.folder / f)
@@ -224,9 +387,10 @@ class Docs:
                     keep += [{"file": f, "part": i + 1, "text": c, "mtime": mtime, "size": size,
                               "vector": v} for i, (c, v) in enumerate(zip(chunks, vecs))]
                     added += 1
-            if changed or gone:
+            if changed or gone or changed_index:
                 self.store.entries = keep
                 self.store.meta["model"] = self.embedder.model
+                self.store.meta["source"] = source
                 self.store.save()
             self._checked = time.monotonic()
             return f"indexed {added} file(s), removed {len(gone)}, {len(files)} in the folder"
